@@ -6,6 +6,8 @@
 use std::{collections::VecDeque, ops::Range};
 pub use unuit_line::{Display, Editor, Error, Key, Mode, Motion, Plan, Reply, Selection};
 mod clipboard;
+#[cfg(feature = "i18n")]
+pub mod i18n;
 mod layout_capture;
 pub use layout_capture::LayoutCapture;
 #[cfg(feature = "codegen")]

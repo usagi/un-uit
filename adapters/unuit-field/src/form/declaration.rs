@@ -280,7 +280,10 @@ impl<K: Copy + Eq> Form<K> {
 				};
 				draw(Row {
 					id: c.id,
-					caption: s.caption,
+					caption: Caption {
+						label: s.owned_label.as_deref().unwrap_or(s.caption.label),
+						..s.caption
+					},
 					label: label.map(shift),
 					bounds: FieldRow {
 						frame: shift(bounds.frame),

@@ -820,3 +820,48 @@ impl<K: Copy + Eq> Form<K> {
 		self.controls[i].span = if span == 0 { usize::MAX } else { usize::from(span) }
 	}
 }
+
+#[cfg(all(feature = "i18n", feature = "declarative"))]
+impl<K: Copy + Eq> Form<K> {
+	/// Validate every target before changing any text. Retry after IME commit
+	/// or cancellation. Keeps draft values, focus, history and choice IDs.
+	/// Repaint and remeasure before input (use MountedForm::edit if mounted).
+	pub fn relabel(&mut self, changes: &[crate::i18n::Label<'_, K>]) -> Result<(), crate::i18n::RelabelError<K>> {
+		use crate::i18n::{Label, RelabelError};
+		use controls::Visual;
+		if let Some(k) = self.composing_field() {
+			return Err(RelabelError::Composing(k));
+		}
+		let mut edits = Vec::with_capacity(changes.len());
+		for &change in changes {
+			let (id, choice, text) = match change {
+				Label::Control(id, text) => (id, None, text),
+				Label::Choice(id, item, text) => (id, Some(item), text),
+			};
+			let i = self.index(id).ok_or(RelabelError::Unknown(id))?;
+			let c = &self.controls[i];
+			let option = match (choice, c.visual.as_deref()) {
+				(Some(item), Some(Visual::Choices(g))) => {
+					Some(g.options.iter().position(|o| o.id == item).ok_or(RelabelError::Unknown(item))?)
+				}
+				(None, Some(Visual::Action { .. } | Visual::Check(_))) => None,
+				(None, None) if c.spec.is_some() => None,
+				_ => return Err(RelabelError::Unknown(id)),
+			};
+			edits.push((i, option, text));
+		}
+		for (i, option, text) in edits {
+			let c = &mut self.controls[i];
+			match c.visual.as_deref_mut() {
+				Some(Visual::Check(label) | Visual::Action { label, .. }) => *label = text.to_owned().into(),
+				Some(Visual::Choices(g)) => {
+					g.options[option.unwrap()].label = text.to_owned().into();
+					#[cfg(feature = "standard")]
+					self.invalidate_list_metrics(self.controls[i].id);
+				}
+				None => c.spec.as_mut().unwrap().owned_label = Some(text.into()),
+			}
+		}
+		Ok(())
+	}
+}

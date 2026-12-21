@@ -21,6 +21,17 @@ cargo run --locked --manifest-path adapters/unuit-field/Cargo.toml --features na
 [フォームの例](adapters/unuit-field/examples/profiles.rs) は複数列の入力欄と確認画面を表示します。
 後者にはデスクトップ環境と欧文・日本語フォントが必要です。GNU/Linux では標準のフォント探索に `fc-match` を使います。
 
+## 表示言語を切り替える
+
+```toml
+[dependencies]
+unuit-field = { version = "1.1", features = ["i18n-toml"] }
+```
+
+[Catalog](adapters/unuit-field/src/i18n.rs) に既定文を登録し、起動時に `load_dir` で利用者の辞書を読み込めます。例えば `fr-FR.toml` に `nav.open = "Ouvrir"` を置くと、登録済みの `nav.open` をフランス語で表示できます。既存言語の部分的な変更も可能です。未知のキーや変数の不一致があるファイルは全体を拒否し、理由を `Report::rejected` に返します。
+
+言語の列挙には `locales`、OS言語と使える書体に応じた選択には `resolve` を使います。選択の保存先はアプリケーションで決めます。組み込み辞書だけなら `i18n` を選ぶとTOMLの依存は増えません。
+
 ## Workbench からアプリを作る
 
 ```sh

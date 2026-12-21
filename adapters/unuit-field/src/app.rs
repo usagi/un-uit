@@ -27,6 +27,69 @@ struct Active<S, K> {
 	id: K,
 	cancelled: bool,
 }
+/// Built-in UI messages. The host can supply text from its own catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum AppMessage {
+	Wait,
+	SaveOrCancel,
+	CancelRequested,
+	Busy,
+	Reverted,
+	Commit,
+	Settings,
+	Unchanged,
+	Check,
+	Cancel,
+	Working,
+	Unsaved,
+	Cancelled,
+	Stale,
+	Failed,
+	Rejected,
+}
+impl AppMessage {
+	pub fn japanese(self) -> &'static str {
+		match self {
+			Self::Wait => "処理が完了してから閉じてください",
+			Self::SaveOrCancel => "保存または取消を選んでから閉じてください",
+			Self::CancelRequested => "取消を要求しました",
+			Self::Busy => "処理中です",
+			Self::Reverted => "保存時の状態に戻しました",
+			Self::Commit => "入力を確定してください",
+			Self::Settings => "設定を確認してください",
+			Self::Unchanged => "変更はありません",
+			Self::Check => "入力を確認してください",
+			Self::Cancel => "処理を取り消す",
+			Self::Working => "処理中…",
+			Self::Unsaved => "追加の変更は未保存です",
+			Self::Cancelled => "取り消しました",
+			Self::Stale => "変更前の結果を破棄しました",
+			Self::Failed => "処理が異常終了しました。保存先を確認してください",
+			Self::Rejected => "入力を受け付けられませんでした",
+		}
+	}
+	pub fn english(self) -> &'static str {
+		match self {
+			Self::Wait => "Wait for the operation to finish before closing.",
+			Self::SaveOrCancel => "Save or cancel before closing.",
+			Self::CancelRequested => "Cancellation requested.",
+			Self::Busy => "An operation is in progress.",
+			Self::Reverted => "Restored saved settings.",
+			Self::Commit => "Finish editing first.",
+			Self::Settings => "Check your settings.",
+			Self::Unchanged => "No changes.",
+			Self::Check => "Check your input.",
+			Self::Cancel => "Cancel operation",
+			Self::Working => "Working…",
+			Self::Unsaved => "Additional changes are unsaved.",
+			Self::Cancelled => "Cancelled.",
+			Self::Stale => "Discarded an outdated result.",
+			Self::Failed => "Operation failed. Check the destination.",
+			Self::Rejected => "Input rejected.",
+		}
+	}
+}
 pub struct App<S, K> {
 	model: S,
 	schema: Schema<S, K>,
@@ -75,6 +138,16 @@ impl<S: Clone + Send + 'static, K: Copy + Eq + Send + std::fmt::Debug + 'static>
 		self
 	}
 	pub fn run(self, options: Options<K>) -> native::Result<S> {
+		self.run_localized(options, Fonts::system()?, |m| m.japanese().into())
+	}
+	/// Supply Latin-only or custom fonts and resolve messages at event time.
+	/// For example, use 'm.english().into()' for an English-only application.
+	pub fn run_localized(
+		self,
+		options: Options<K>,
+		mut fonts: Fonts,
+		tr: impl Fn(AppMessage) -> std::borrow::Cow<'static, str>,
+	) -> native::Result<S> {
 		let Self {
 			model,
 			schema,
@@ -107,7 +180,7 @@ impl<S: Clone + Send + 'static, K: Copy + Eq + Send + std::fmt::Debug + 'static>
 		let mut workspace = Some(workspace);
 		let mut active = None::<Active<S, K>>;
 		let mut wake = None;
-		let mut fonts = Fonts::system()?;
+
 		native::run_dialogs(options, &mut root, &mut fonts, |f, h, event| {
 			let w = h.workspace_mut();
 			match event {
@@ -117,9 +190,9 @@ impl<S: Clone + Send + 'static, K: Copy + Eq + Send + std::fmt::Debug + 'static>
 				}
 				Event::CloseRequested => {
 					if active.is_some() {
-						f.notice(Severity::Warning, "処理が完了してから閉じてください")
+						f.notice(Severity::Warning, tr(AppMessage::Wait))
 					} else if f.composing() || !matches!(state.studio().changes(f,w.unwrap()),Ok(c) if c.is_empty()) {
-						f.notice(Severity::Warning, "保存または取消を選んでから閉じてください")
+						f.notice(Severity::Warning, tr(AppMessage::SaveOrCancel))
 					} else {
 						return Response::Exit(());
 					}
@@ -129,18 +202,18 @@ impl<S: Clone + Send + 'static, K: Copy + Eq + Send + std::fmt::Debug + 'static>
 						if a.ticket.is_none() && id == a.id {
 							a.cancelled = true;
 							a.job.cancel();
-							f.notice(Severity::Info, "取消を要求しました")
+							f.notice(Severity::Info, tr(AppMessage::CancelRequested))
 						} else {
-							f.notice(Severity::Info, "処理中です")
+							f.notice(Severity::Info, tr(AppMessage::Busy))
 						}
 						return Response::Redraw;
 					}
 					if id == cancel {
 						if state.revert(f, w.unwrap()).is_ok() {
 							observe(&state);
-							f.notice(Severity::Info, "保存時の状態に戻しました")
+							f.notice(Severity::Info, tr(AppMessage::Reverted))
 						} else {
-							f.notice(Severity::Warning, "入力を確定してください")
+							f.notice(Severity::Warning, tr(AppMessage::Commit))
 						}
 						return Response::Redraw;
 					}
@@ -153,13 +226,13 @@ impl<S: Clone + Send + 'static, K: Copy + Eq + Send + std::fmt::Debug + 'static>
 						let tx = match state.begin(f, h, None) {
 							Ok(tx) => tx,
 							Err(e) => {
-								f.notice(Severity::Error, format!("設定を確認してください  {e:?}"));
+								f.notice(Severity::Error, format!("{}  {e:?}", tr(AppMessage::Settings)));
 								return Response::Redraw;
 							}
 						};
 						if tx.changes().is_empty() {
 							state.abort(tx.ticket()).unwrap();
-							f.notice(Severity::Info, "変更はありません");
+							f.notice(Severity::Info, tr(AppMessage::Unchanged));
 							return Response::Redraw;
 						}
 						ticket = Some(tx.ticket());
@@ -170,7 +243,7 @@ impl<S: Clone + Send + 'static, K: Copy + Eq + Send + std::fmt::Debug + 'static>
 						})
 					} else if let Some(t) = tasks.iter().find(|t| t.id == id) {
 						let Ok(snapshot) = state.begin(f, h, None) else {
-							f.notice(Severity::Warning, "入力を確認してください");
+							f.notice(Severity::Warning, tr(AppMessage::Check));
 							return Response::Redraw;
 						};
 						state.abort(snapshot.ticket()).unwrap();
@@ -186,7 +259,7 @@ impl<S: Clone + Send + 'static, K: Copy + Eq + Send + std::fmt::Debug + 'static>
 							for t in &tasks {
 								w.set_tool_enabled(t.id, t.id == id);
 								if t.id == id {
-									w.set_tool_label(id, "処理を取り消す");
+									w.set_tool_label(id, tr(AppMessage::Cancel));
 								}
 							}
 							active = Some(Active {
@@ -196,7 +269,7 @@ impl<S: Clone + Send + 'static, K: Copy + Eq + Send + std::fmt::Debug + 'static>
 								id,
 								cancelled: false,
 							});
-							f.notice(Severity::Info, "処理中…")
+							f.notice(Severity::Info, tr(AppMessage::Working))
 						}
 						Err(e) => {
 							if let Some(t) = ticket {
@@ -241,13 +314,13 @@ impl<S: Clone + Send + 'static, K: Copy + Eq + Send + std::fmt::Debug + 'static>
 								if a.revision == state.revision() {
 									msg
 								} else {
-									format!("{msg}  追加の変更は未保存です")
+									format!("{msg}  {}", tr(AppMessage::Unsaved))
 								},
 							)
 						}
-						Update::Done(ResultOf::Command(_)) if a.cancelled => f.notice(Severity::Info, "取り消しました"),
+						Update::Done(ResultOf::Command(_)) if a.cancelled => f.notice(Severity::Info, tr(AppMessage::Cancelled)),
 						Update::Done(ResultOf::Command(_)) if a.revision != state.revision() => {
-							f.notice(Severity::Warning, "変更前の結果を破棄しました")
+							f.notice(Severity::Warning, tr(AppMessage::Stale))
 						}
 						Update::Done(ResultOf::Command(Ok((s, msg)))) => match state.update(f, w, |d| *d = s) {
 							Ok(()) => {
@@ -262,13 +335,13 @@ impl<S: Clone + Send + 'static, K: Copy + Eq + Send + std::fmt::Debug + 'static>
 							}
 							let msg = match other {
 								Update::Done(ResultOf::Command(Err(e)) | ResultOf::Write(_, Err(e))) => e,
-								_ => "処理が異常終了しました。保存先を確認してください".into(),
+								_ => tr(AppMessage::Failed).into_owned(),
 							};
 							f.notice(Severity::Error, msg)
 						}
 					}
 				}
-				Event::Rejected(_) => f.notice(Severity::Error, "入力を受け付けられませんでした"),
+				Event::Rejected(_) => f.notice(Severity::Error, tr(AppMessage::Rejected)),
 				_ => return Response::Keep,
 			}
 			Response::Redraw

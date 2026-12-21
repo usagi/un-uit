@@ -278,25 +278,101 @@ pub fn divider(s: &mut impl Surface, c: Colors, b: Bounds) {
 	s.rect(b.local((b.w - w) / 2., (b.h - h) / 2., w, h), 1.5, c.muted, 0.)
 }
 pub fn preview(s: &mut impl Surface, c: Colors, b: Bounds, valid: bool) -> Result<(), crate::Error> {
+	preview_label(s, c, b, valid, if valid { "ここに配置" } else { "配置不可" })
+}
+pub fn preview_label(s: &mut impl Surface, c: Colors, b: Bounds, valid: bool, label: &str) -> Result<(), crate::Error> {
 	let ink = if valid { c.focus } else { c.error };
 	s.rect(b, 4., ink, 3.);
 	if b.w >= 104. && b.h >= 32. {
 		let r = b.local((b.w - 100.) / 2., (b.h - 30.) / 2., 100., 30.);
 		s.rect(r, 5., c.fill, 0.);
-		let t = s.prepare(if valid { "ここに配置" } else { "配置不可" }, 14., 30., Mode::End(84.))?;
+		let t = s.prepare(label, 14., 30., Mode::End(84.))?;
 		s.text(r.inset(8., 0.), &t, ink, 0.)
 	}
 	Ok(())
 }
 
+/// Built-in UI messages. The host can supply text from its own catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum DockMessage {
+	Drop,
+	Invalid,
+	Workspaces,
+	Name,
+	Switch,
+	Duplicate,
+	Rename,
+	Delete,
+	Close,
+	Confirm,
+	BadName,
+	Exists,
+	Busy,
+	Check,
+}
+impl DockMessage {
+	pub fn japanese(self) -> &'static str {
+		match self {
+			Self::Drop => "ここに配置",
+			Self::Invalid => "配置不可",
+			Self::Workspaces => "作業空間",
+			Self::Name => "新しい名前",
+			Self::Switch => "選択した配置に切替",
+			Self::Duplicate => "現在の配置を複製",
+			Self::Rename => "選択した配置を改名",
+			Self::Delete => "選択した配置を削除",
+			Self::Close => "戻る",
+			Self::Confirm => "削除しますか？",
+			Self::BadName => "名前を確認してください",
+			Self::Exists => "その名前は既にあります",
+			Self::Busy => "現在は操作できません",
+			Self::Check => "配置を確認してください",
+		}
+	}
+	pub fn english(self) -> &'static str {
+		match self {
+			Self::Drop => "Drop here",
+			Self::Invalid => "Invalid",
+			Self::Workspaces => "Workspace",
+			Self::Name => "New name",
+			Self::Switch => "Switch to selection",
+			Self::Duplicate => "Duplicate current",
+			Self::Rename => "Rename selection",
+			Self::Delete => "Delete selection",
+			Self::Close => "Back",
+			Self::Confirm => "Delete?",
+			Self::BadName => "Check the name.",
+			Self::Exists => "Name already in use.",
+			Self::Busy => "Unavailable.",
+			Self::Check => "Check the layout.",
+		}
+	}
+}
 /// A self-contained u32 form for a dedicated page. Names are frozen until
 /// refresh, so a delayed command never selects a different row by index.
 #[derive(Default)]
 pub struct Manager {
+	#[cfg(feature = "i18n")]
+	translator: Option<Box<dyn Fn(DockMessage) -> std::borrow::Cow<'static, str> + Send + Sync>>,
 	rows: Vec<String>,
 	armed: Option<String>,
 }
 impl Manager {
+	#[cfg(feature = "i18n")]
+	pub fn localized(tr: impl Fn(DockMessage) -> std::borrow::Cow<'static, str> + Send + Sync + 'static) -> Self {
+		Self {
+			translator: Some(Box::new(tr)),
+			..Self::default()
+		}
+	}
+	fn text(&self, key: DockMessage) -> std::borrow::Cow<'static, str> {
+		#[cfg(feature = "i18n")]
+		if let Some(f) = &self.translator {
+			return f(key);
+		}
+		key.japanese().into()
+	}
 	pub const SWITCH: u32 = 3;
 	pub const DUPLICATE: u32 = 4;
 	pub const RENAME: u32 = 5;
@@ -313,14 +389,21 @@ impl Manager {
 			.map(|(i, n)| Choice::new(i as u32, if n == current { format!("●  {n}") } else { format!("     {n}") }));
 		let selected = self.rows.iter().position(|v| v == current).unwrap() as u32;
 		let mut f = Form::new([
-			Action::new(0, format!("作業空間    /    {current}")).disabled().build().full_row(),
+			Action::new(0, format!("{}    /    {current}", self.text(DockMessage::Workspaces)))
+				.disabled()
+				.build()
+				.full_row(),
 			Control::list(1, list, Some(selected), 5).unwrap().full_row(),
-			Input::new(2, "新しい名前").history(8).build().full_row(),
-			Action::new(3, "選択した配置に切替").primary().build(),
-			Action::new(4, "現在の配置を複製").build(),
-			Action::new(5, "選択した配置を改名").build(),
-			Action::new(6, "選択した配置を削除").build(),
-			Action::new(Self::CLOSE, "戻る").build().full_row(),
+			Input::new(2, "")
+				.owned_label(self.text(DockMessage::Name).into_owned())
+				.history(8)
+				.build()
+				.full_row(),
+			Action::new(3, self.text(DockMessage::Switch)).primary().build(),
+			Action::new(4, self.text(DockMessage::Duplicate)).build(),
+			Action::new(5, self.text(DockMessage::Rename)).build(),
+			Action::new(6, self.text(DockMessage::Delete)).build(),
+			Action::new(Self::CLOSE, self.text(DockMessage::Close)).build().full_row(),
 		])
 		.unwrap();
 		f.columns(10., [unuit::layout::Track::fill(1); 2]).unwrap();
@@ -346,7 +429,7 @@ impl Manager {
 			return Err(Error::Invalid);
 		}
 		let armed = self.armed.take();
-		form.set_action_label(6, "選択した配置を削除");
+		form.set_action_label(6, self.text(DockMessage::Delete));
 		let result = if !spaces.names().eq(self.rows.iter().map(String::as_str)) {
 			Err(Error::Incompatible)
 		} else {
@@ -358,7 +441,14 @@ impl Manager {
 				6 if armed.as_ref() == Some(selected) => spaces.delete(selected),
 				6 => {
 					self.armed = Some(selected.clone());
-					form.set_action_label(6, format!("「{selected}」を削除しますか？"));
+					form.set_action_label(6, {
+						let prompt = self.text(DockMessage::Confirm);
+						if prompt == DockMessage::Confirm.japanese() {
+							format!("「{selected}」{prompt}")
+						} else {
+							format!("{prompt}  {selected}")
+						}
+					});
 					return Ok(());
 				}
 				_ => return Err(Error::Unknown),
@@ -368,10 +458,10 @@ impl Manager {
 			form.set_action_label(
 				0,
 				match err {
-					Error::InvalidName => "名前を確認してください",
-					Error::Duplicate => "その名前は既にあります",
-					Error::Busy => "現在は操作できません",
-					_ => "配置を確認してください",
+					Error::InvalidName => self.text(DockMessage::BadName),
+					Error::Duplicate => self.text(DockMessage::Exists),
+					Error::Busy => self.text(DockMessage::Busy),
+					_ => self.text(DockMessage::Check),
 				},
 			);
 		} else {
