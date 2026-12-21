@@ -1,0 +1,19 @@
+UNUIT	2	101	18
+100	0	group	2	1	0	8	0	1	インスペクター
+1	100	caption	1	1	0	8	0	0
+2	100	search	1	1	0	8	0	0
+40	100	action	1	1	0	8	0	1	上へ
+41	100	action	1	1	0	8	0	1	下へ
+42	100	action	1	1	0	8	0	1	親を移す
+43	100	action	1	1	0	8	0	1	列切替
+53	100	action	1	1	0	8	0	1	伸縮
+54	100	action	1	1	0	8	0	1	列間
+55	100	action	1	1	0	8	0	1	行伸縮
+56	100	action	1	1	0	8	0	1	幅
+44	100	action	1	1	0	8	0	1	有効
+45	100	action	1	1	0	8	0	1	削除
+46	100	action	1	1	0	8	0	1	−
+47	100	action	1	1	0	8	0	1	＋
+50	100	action	1	1	0	8	0	1	Rust 表示
+51	100	action	1	1	0	8	0	1	コピー
+52	100	primary	1	1	0	8	0	0	Rust を新規保存

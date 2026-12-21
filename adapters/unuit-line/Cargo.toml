@@ -1,0 +1,16 @@
+[package]
+name = "unuit-line"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/usagi/un-uit"
+description = "Single-line editing and Unicode wrapping for UNUIT"
+
+[features]
+default = []
+edit = []
+wrap = ["dep:unicode-linebreak"]
+
+[dependencies]
+unicode-segmentation = "1.14"
+unicode-linebreak = { version = "0.1.5", optional = true }

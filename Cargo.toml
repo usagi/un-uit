@@ -1,0 +1,25 @@
+[package]
+name = "unuit"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "U.N. User Interface Toolkit — portable layout and interaction primitives"
+repository = "https://github.com/usagi/un-uit"
+
+[features]
+default = []
+layout = []
+input = []
+theme = []
+builtin-theme = ["theme"]
+widgets = ["theme"]
+motion = []
+
+
+[[example]]
+name="package_list"
+required-features=["layout","input"]
+
+[workspace]
+resolver = "3"
+members = ["adapters/unuit-*"]

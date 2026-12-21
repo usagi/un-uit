@@ -1,0 +1,9 @@
+UNUIT	3	101	8
+100	0	group	1	1	0	8	0	1		0	ツールバー
+1	100	action	1	1	0	8	0	1	run	0	実行
+2	100	action	1	1	0	8	0	1	edit	0	配置編集
+3	100	action	1	1	0	8	0	1	preview	0	合成プレビュー
+4	100	action	1	1	0	8	0	1	next	0	次の画面
+5	100	action	1	1	0	8	0	1	undo	0	戻す
+6	100	action	1	1	0	8	0	1	redo	0	やり直す
+7	100	action	1	1	0	8	0	1	diff	0	変更差分
