@@ -151,6 +151,65 @@ fn rgb_crop_scale_and_clip() {
 	assert_eq!(out[10], blend(4, 0x123456, 128. / 255.));
 }
 
+#[cfg(test)]
+#[test]
+fn expressive_primitives_blend_clip_and_validate() {
+	assert_eq!(mix_rgb(0x000000, 0xff8040, 0.), 0x000000);
+	assert_eq!(mix_rgb(0x000000, 0xff8040, 1.), 0xff8040);
+	assert_eq!(mix_rgb(0x000000, 0xff0000, 0.5), 0x800000);
+	assert_eq!(mix_rgb(0x102030, 0x405060, -2.), 0x102030);
+	assert_eq!(mix_rgb(0x102030, 0x405060, 2.), 0x405060);
+
+	let mut out = vec![0u32; 20 * 20];
+	let mut fonts = Fonts {
+		faces: vec![],
+		digit_em: None,
+		runs: VecDeque::new(),
+	};
+	let mut c = Canvas::new(&mut out, 20, 1., &mut fonts).unwrap();
+	c.fill_bg(0x101010);
+	assert!(c.pixels.iter().all(|&p| p == 0x101010));
+
+	// Alpha rect fill + scissor clipping.
+	c.clipped(unuit::area(2., 2., 4., 4.), |c| {
+		c.rect_alpha(unuit::area(0., 0., 10., 10.), 0., 0xffffff, 0.5, 0.);
+	})
+	.unwrap();
+	assert_eq!(c.pixels[0], 0x101010);
+	assert_eq!(c.pixels[3 * 20 + 3], blend(0x101010, 0xffffff, 0.5));
+	assert_eq!(c.pixels[8 * 20 + 8], 0x101010);
+
+	// Horizontal gradient progresses from black to red.
+	c.rect_gradient(unuit::area(0., 10., 20., 4.), 0., 0x000000, 0xff0000, 0., 1.);
+	let left_r = (c.pixels[12 * 20 + 1] >> 16) & 255;
+	let right_r = (c.pixels[12 * 20 + 18] >> 16) & 255;
+	assert!(right_r > left_r + 120);
+
+	// Outer glow tints just outside rect while leaving inside untouched.
+	c.fill_bg(0x000000);
+	c.glow(unuit::area(8., 8., 4., 4.), 0., 4., 0x00ff00, 0.5);
+	assert_eq!(c.pixels[9 * 20 + 9], 0x000000);
+	assert!((c.pixels[9 * 20 + 7] >> 8) & 255 > 0);
+	assert_eq!(c.pixels[0], 0x000000);
+
+	// Circle and line touch expected centers.
+	c.fill_bg(0x000000);
+	c.circle(10., 10., 3., 0x0000ff, 1., 0.);
+	assert_eq!(c.pixels[10 * 20 + 10], 0x0000ff);
+	c.line(0., 18., 19., 18., 2., 0xff00ff, 1.);
+	assert_eq!(c.pixels[18 * 20 + 10], 0xff00ff);
+
+	// RGBA blit alpha handling and invalid input checks.
+	let rgba = [255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 128, 255, 255, 255, 255];
+	c.fill_bg(0x000000);
+	c.blit_rgba(&rgba, 2, 2, unuit::area(2., 2., 4., 4.), 255).unwrap();
+	assert!((c.pixels[2 * 20 + 2] >> 16) & 255 > 200);
+	assert_eq!(c.pixels[2 * 20 + 5], 0x000000);
+	assert!(c.blit_rgba(&rgba, 0, 2, unuit::area(0., 0., 2., 2.), 255).is_err());
+	assert!(c.blit_rgba(&rgba[..4], 2, 2, unuit::area(0., 0., 2., 2.), 255).is_err());
+	assert!(c.blit_rgba(&rgba, 2, 2, unuit::area(0., 0., 0., 2.), 255).is_err());
+}
+
 #[cfg(feature = "shaping")]
 pub use picture::{PositionedGlyph, ShapedLine, ShapedParagraph};
 pub struct Run {
@@ -336,6 +395,344 @@ impl<'a> Canvas<'a> {
 			edge(b.bottom()).min(self.scissor[3]),
 		]
 	}
+	/// Fill the active scissor rectangle with an opaque 0x00RRGGBB color.
+	pub fn fill_bg(&mut self, color: u32) {
+		let [l, t, r, b] = self.scissor;
+		if l >= r || t >= b {
+			return;
+		}
+		let c = color & 0xffffff;
+		for y in t..b {
+			self.pixels[y * self.width + l..y * self.width + r].fill(c);
+		}
+	}
+	/// Anti-aliased rounded rectangle fill (`stroke <= 0`) or outline with alpha blending.
+	pub fn rect_alpha(&mut self, b: Bounds, radius: f32, color: u32, alpha: f32, stroke: f32) {
+		let a_base = alpha.clamp(0., 1.);
+		if a_base <= 0. || b.w <= 0. || b.h <= 0. || !b.x.is_finite() || !b.y.is_finite() || !b.w.is_finite() || !b.h.is_finite() {
+			return;
+		}
+		if a_base >= 1. && stroke <= 0. {
+			self.rect(b, radius, color, 0.);
+			return;
+		}
+		let [l, t, r, bottom] = self.clip(b);
+		if l >= r || t >= bottom {
+			return;
+		}
+		let (cx, cy) = b.center();
+		let rad = radius.max(0.).min(b.w * 0.5).min(b.h * 0.5);
+		let c = color & 0xffffff;
+		let margin = rad.max(stroke.max(0.)) + 1. / self.scale;
+		let left = (((b.x + margin) * self.scale).ceil() as usize).clamp(l, r);
+		let right = (((b.right() - margin) * self.scale).floor() as usize).clamp(left, r);
+		for y in t..bottom {
+			let dy = ((y as f32 + 0.5) / self.scale - cy).abs() - b.h * 0.5 + rad;
+			let end = if dy - rad < -margin {
+				if stroke <= 0. {
+					let row = &mut self.pixels[y * self.width + left..y * self.width + right];
+					for p in row {
+						*p = blend(*p, c, a_base);
+					}
+				}
+				left
+			} else {
+				right
+			};
+			for x in (l..end).chain(right..r) {
+				let dx = ((x as f32 + 0.5) / self.scale - cx).abs() - b.w * 0.5 + rad;
+				let distance = dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - rad;
+				let d = if stroke > 0. { distance.max(-stroke - distance) } else { distance };
+				let cov = (0.5 - d * self.scale).clamp(0., 1.);
+				if cov > 0. {
+					let p = &mut self.pixels[y * self.width + x];
+					*p = blend(*p, c, cov * a_base);
+				}
+			}
+		}
+	}
+	/// Anti-aliased rounded rectangle filled with a linear RGB gradient along `angle_deg`
+	/// (`0` = left-to-right, `90` = top-to-bottom, `135` = top-left to bottom-right).
+	pub fn rect_gradient(&mut self, b: Bounds, radius: f32, start: u32, end: u32, angle_deg: f32, alpha: f32) {
+		let a_base = alpha.clamp(0., 1.);
+		if a_base <= 0.
+			|| b.w <= 0.
+			|| b.h <= 0.
+			|| !b.x.is_finite()
+			|| !b.y.is_finite()
+			|| !b.w.is_finite()
+			|| !b.h.is_finite()
+			|| !angle_deg.is_finite()
+		{
+			return;
+		}
+		let [l, t, r, bottom] = self.clip(b);
+		if l >= r || t >= bottom {
+			return;
+		}
+		let (cx, cy) = b.center();
+		let rad = radius.max(0.).min(b.w * 0.5).min(b.h * 0.5);
+		let theta = angle_deg.to_radians();
+		let (dx_dir, dy_dir) = (theta.cos(), theta.sin());
+		let half_span = (b.w * 0.5 * dx_dir.abs() + b.h * 0.5 * dy_dir.abs()).max(1e-5);
+		let margin = rad + 1. / self.scale;
+		let left = (((b.x + margin) * self.scale).ceil() as usize).clamp(l, r);
+		let right = (((b.right() - margin) * self.scale).floor() as usize).clamp(left, r);
+		let inv_scale = 1. / self.scale;
+		let sr = ((start >> 16) & 255) as f32;
+		let sg = ((start >> 8) & 255) as f32;
+		let sb = (start & 255) as f32;
+		let dr = ((end >> 16) & 255) as f32 - sr;
+		let dg = ((end >> 8) & 255) as f32 - sg;
+		let db = (end & 255) as f32 - sb;
+		let grad_color = |px: f32, py: f32| -> u32 {
+			let proj = (px - cx) * dx_dir + (py - cy) * dy_dir;
+			let u = ((proj / half_span) * 0.5 + 0.5).clamp(0., 1.);
+			let cr = (sr + dr * u).round().clamp(0., 255.) as u32;
+			let cg = (sg + dg * u).round().clamp(0., 255.) as u32;
+			let cb = (sb + db * u).round().clamp(0., 255.) as u32;
+			(cr << 16) | (cg << 8) | cb
+		};
+		for y in t..bottom {
+			let py = (y as f32 + 0.5) * inv_scale;
+			let dy = (py - cy).abs() - b.h * 0.5 + rad;
+			let end_x = if dy - rad < -margin {
+				if a_base >= 1. {
+					for x in left..right {
+						let px = (x as f32 + 0.5) * inv_scale;
+						self.pixels[y * self.width + x] = grad_color(px, py);
+					}
+				} else {
+					for x in left..right {
+						let px = (x as f32 + 0.5) * inv_scale;
+						let p = &mut self.pixels[y * self.width + x];
+						*p = blend(*p, grad_color(px, py), a_base);
+					}
+				}
+				left
+			} else {
+				right
+			};
+			for x in (l..end_x).chain(right..r) {
+				let px = (x as f32 + 0.5) * inv_scale;
+				let dx = (px - cx).abs() - b.w * 0.5 + rad;
+				let distance = dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - rad;
+				let cov = (0.5 - distance * self.scale).clamp(0., 1.);
+				if cov > 0. {
+					let p = &mut self.pixels[y * self.width + x];
+					*p = blend(*p, grad_color(px, py), cov * a_base);
+				}
+			}
+		}
+	}
+	/// Soft outer ambient glow/halo around a rounded rectangle using quadratic falloff.
+	pub fn glow(&mut self, b: Bounds, radius: f32, spread: f32, color: u32, alpha: f32) {
+		let a_base = alpha.clamp(0., 1.);
+		if a_base <= 0.
+			|| spread <= 0.
+			|| !spread.is_finite()
+			|| b.w <= 0.
+			|| b.h <= 0.
+			|| !b.x.is_finite()
+			|| !b.y.is_finite()
+			|| !b.w.is_finite()
+			|| !b.h.is_finite()
+		{
+			return;
+		}
+		let outer = unuit::area(b.x - spread, b.y - spread, b.w + spread * 2., b.h + spread * 2.);
+		let [l, t, r, bottom] = self.clip(outer);
+		if l >= r || t >= bottom {
+			return;
+		}
+		let (cx, cy) = b.center();
+		let rad = radius.max(0.).min(b.w * 0.5).min(b.h * 0.5);
+		let c = color & 0xffffff;
+		let inv_scale = 1. / self.scale;
+		let inv_spread = 1. / spread;
+		for y in t..bottom {
+			let py = (y as f32 + 0.5) * inv_scale;
+			let dy = (py - cy).abs() - b.h * 0.5 + rad;
+			for x in l..r {
+				let px = (x as f32 + 0.5) * inv_scale;
+				let dx = (px - cx).abs() - b.w * 0.5 + rad;
+				let d = dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - rad;
+				if d > 0. && d < spread {
+					let f = 1. - d * inv_spread;
+					let p = &mut self.pixels[y * self.width + x];
+					*p = blend(*p, c, f * f * a_base);
+				}
+			}
+		}
+	}
+	/// Anti-aliased filled circle (`stroke <= 0`) or ring with alpha blending.
+	pub fn circle(&mut self, cx: f32, cy: f32, radius: f32, color: u32, alpha: f32, stroke: f32) {
+		let a_base = alpha.clamp(0., 1.);
+		if a_base <= 0. || radius <= 0. || !cx.is_finite() || !cy.is_finite() || !radius.is_finite() {
+			return;
+		}
+		let pad = stroke.max(0.) * 0.5 + 1.5 / self.scale;
+		let box_b = unuit::area(cx - radius - pad, cy - radius - pad, (radius + pad) * 2., (radius + pad) * 2.);
+		let [l, t, r, bottom] = self.clip(box_b);
+		if l >= r || t >= bottom {
+			return;
+		}
+		let c = color & 0xffffff;
+		let inv_scale = 1. / self.scale;
+		let half_stroke = stroke * 0.5;
+		for y in t..bottom {
+			let dy = (y as f32 + 0.5) * inv_scale - cy;
+			for x in l..r {
+				let dx = (x as f32 + 0.5) * inv_scale - cx;
+				let dist = dx.hypot(dy);
+				let d = if stroke > 0. { (dist - radius).abs() - half_stroke } else { dist - radius };
+				let cov = (0.5 - d * self.scale).clamp(0., 1.);
+				if cov > 0. {
+					let p = &mut self.pixels[y * self.width + x];
+					*p = blend(*p, c, cov * a_base);
+				}
+			}
+		}
+	}
+	/// Anti-aliased line segment with rounded caps.
+	#[allow(clippy::too_many_arguments)]
+	pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: u32, alpha: f32) {
+		let a_base = alpha.clamp(0., 1.);
+		if a_base <= 0. || thickness <= 0. || ![x0, y0, x1, y1, thickness].iter().all(|v| v.is_finite()) {
+			return;
+		}
+		let half = thickness * 0.5;
+		let pad = half + 1.5 / self.scale;
+		let min_x = x0.min(x1) - pad;
+		let min_y = y0.min(y1) - pad;
+		let max_x = x0.max(x1) + pad;
+		let max_y = y0.max(y1) + pad;
+		let [l, t, r, bottom] = self.clip(unuit::area(min_x, min_y, max_x - min_x, max_y - min_y));
+		if l >= r || t >= bottom {
+			return;
+		}
+		let vx = x1 - x0;
+		let vy = y1 - y0;
+		let len_sq = vx * vx + vy * vy;
+		let c = color & 0xffffff;
+		let inv_scale = 1. / self.scale;
+		for y in t..bottom {
+			let py = (y as f32 + 0.5) * inv_scale;
+			for x in l..r {
+				let px = (x as f32 + 0.5) * inv_scale;
+				let u = if len_sq > 1e-6 {
+					(((px - x0) * vx + (py - y0) * vy) / len_sq).clamp(0., 1.)
+				} else {
+					0.
+				};
+				let dist = (px - (x0 + vx * u)).hypot(py - (y0 + vy * u)) - half;
+				let cov = (0.5 - dist * self.scale).clamp(0., 1.);
+				if cov > 0. {
+					let p = &mut self.pixels[y * self.width + x];
+					*p = blend(*p, c, cov * a_base);
+				}
+			}
+		}
+	}
+	/// Bilinear-filtered straight-alpha RGBA8888 image blit onto the RGB canvas.
+	pub fn blit_rgba(&mut self, rgba: &[u8], width: usize, height: usize, dst: Bounds, opacity: u8) -> Result<(), Error> {
+		let needed = width
+			.checked_mul(height)
+			.and_then(|n| n.checked_mul(4))
+			.ok_or(Error::InvalidMetric)?;
+		if width == 0
+			|| height == 0
+			|| rgba.len() < needed
+			|| dst.w <= 0.
+			|| dst.h <= 0.
+			|| ![dst.x, dst.y, dst.w, dst.h, dst.right(), dst.bottom()].iter().all(|v| v.is_finite())
+		{
+			return Err(Error::InvalidMetric);
+		}
+		if opacity == 0 {
+			return Ok(());
+		}
+		let [l, t, r, bottom] = self.clip(dst);
+		if l >= r || t >= bottom {
+			return Ok(());
+		}
+		let dst_x0 = dst.x * self.scale;
+		let dst_y0 = dst.y * self.scale;
+		let dst_w = (dst.w * self.scale).max(1e-5);
+		let dst_h = (dst.h * self.scale).max(1e-5);
+		let op = opacity as f32 / 255.;
+		let sample = |ix: usize, iy: usize| -> [f32; 4] {
+			let idx = (iy * width + ix) * 4;
+			[
+				rgba[idx] as f32,
+				rgba[idx + 1] as f32,
+				rgba[idx + 2] as f32,
+				rgba[idx + 3] as f32 / 255.,
+			]
+		};
+		for y in t..bottom {
+			let v = (((y as f32 + 0.5 - dst_y0) / dst_h) * height as f32 - 0.5).clamp(0., (height - 1) as f32);
+			let iy0 = v.floor() as usize;
+			let iy1 = (iy0 + 1).min(height - 1);
+			let fy = v - iy0 as f32;
+			for x in l..r {
+				let u = (((x as f32 + 0.5 - dst_x0) / dst_w) * width as f32 - 0.5).clamp(0., (width - 1) as f32);
+				let ix0 = u.floor() as usize;
+				let ix1 = (ix0 + 1).min(width - 1);
+				let fx = u - ix0 as f32;
+				let p00 = sample(ix0, iy0);
+				let p10 = sample(ix1, iy0);
+				let p01 = sample(ix0, iy1);
+				let p11 = sample(ix1, iy1);
+				let w00 = (1. - fx) * (1. - fy) * p00[3];
+				let w10 = fx * (1. - fy) * p10[3];
+				let w01 = (1. - fx) * fy * p01[3];
+				let w11 = fx * fy * p11[3];
+				let a = ((1. - fx) * (1. - fy) * p00[3]
+					+ fx * (1. - fy) * p10[3]
+					+ (1. - fx) * fy * p01[3]
+					+ fx * fy * p11[3])
+					* op;
+				let w_sum = w00 + w10 + w01 + w11;
+				if a > 0. && w_sum > 1e-6 {
+					let cr = ((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) / w_sum)
+						.round()
+						.clamp(0., 255.) as u32;
+					let cg = ((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) / w_sum)
+						.round()
+						.clamp(0., 255.) as u32;
+					let cb = ((p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) / w_sum)
+						.round()
+						.clamp(0., 255.) as u32;
+					let p = &mut self.pixels[y * self.width + x];
+					*p = blend(*p, (cr << 16) | (cg << 8) | cb, a);
+				}
+			}
+		}
+		Ok(())
+	}
+	/// Measure single-line text width (clamped to `max_width` if elided) and line height in logical units.
+	pub fn text_size(&mut self, text: &str, size: f32, max_width: f32) -> Result<(f32, f32), Error> {
+		let height = size * 1.4;
+		let mode = if max_width.is_finite() && max_width > 0. {
+			Mode::End(max_width)
+		} else {
+			Mode::Natural
+		};
+		let run = self.fonts.prepare(text, size, height, mode)?;
+		let width = run.plan.lines().next().map_or(0., |l| l.width());
+		Ok((width, height))
+	}
+}
+/// Linearly interpolate between two 0x00RRGGBB colors with `t` clamped to `[0, 1]`.
+pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+	let u = t.clamp(0., 1.);
+	let chan = |s: u32| {
+		let ca = ((a >> s) & 255) as f32;
+		let cb = ((b >> s) & 255) as f32;
+		((ca + (cb - ca) * u).round().clamp(0., 255.) as u32) << s
+	};
+	chan(16) | chan(8) | chan(0)
 }
 fn blend(bg: u32, fg: u32, a: f32) -> u32 {
 	let n = (a.clamp(0., 1.) * 255.).round() as u32;
