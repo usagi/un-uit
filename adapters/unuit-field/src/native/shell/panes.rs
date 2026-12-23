@@ -613,7 +613,7 @@ impl<K: Copy + Eq> Deck<K> {
 			&& matches!(event, MouseInput { .. } | CursorMoved { .. })
 			&& let Some(b) = p.frame
 		{
-			p.paint(b, &mut Measure(x.fonts))?
+			p.paint(b, &mut x.fonts.measure())?
 		}
 		let d = match p.host.router.event(&mut p.form, event, z, focused, x.clip) {
 			Ok(d) => d,

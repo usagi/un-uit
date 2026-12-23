@@ -1137,9 +1137,12 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			dirty: w.dirty,
 			occluded: w.occluded,
 			error: None,
+			placement: PlacementTracker::default(),
+			placement_exit: None,
 			finished: Finished {
 				value: None,
 				frames: w.frames,
+				placement: None,
 			},
 			side: page.side.as_ref().map(|p| (p.width, p.height, &draw as &PaintSide<'_, K>)),
 			hook: |f: &mut Form<K>, _: &mut Host<K>, e: Event<'_, K>| -> Response<()> {

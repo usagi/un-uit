@@ -1,11 +1,12 @@
 //! Single-window, event-driven CPU host. Run on the main thread once.
 //! Applications with an event loop should embed routing::Router instead.
 use crate::{
-	Error, Failure, Form, Mode, Outcome, PanelStyle, SystemClipboard,
+	Failure, Form, Outcome, PanelStyle, SystemClipboard,
 	dialog::DialogHost,
 	software::{Canvas, Fonts, Run},
-	standard::Surface,
 };
+#[cfg(feature = "shell")]
+use crate::{Mode, standard::Surface};
 use softbuffer::Context;
 use std::{
 	rc::Rc,
@@ -14,7 +15,9 @@ use std::{
 		atomic::{AtomicBool, Ordering},
 	},
 };
-use unuit::{Bounds, area};
+#[cfg(feature = "shell")]
+use unuit::Bounds;
+use unuit::area;
 use winit::{
 	application::ApplicationHandler,
 	dpi::LogicalSize,
@@ -29,6 +32,59 @@ pub mod shell;
 type PaintSide<'a, K> = dyn Fn(&Form<K>, Bounds, &mut Canvas<'_>) -> Result<()> + 'a;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Snapshot of the last non-minimized window geometry.
+/// Position uses `Window::outer_position` (physical pixels) to avoid title-bar drift;
+/// size uses `Window::inner_size` (physical pixels).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowPlacement {
+	pub outer_position: Option<(i32, i32)>,
+	pub inner_size: (u32, u32),
+	pub scale_factor: f64,
+}
+type PlacementHook = Box<dyn FnMut(WindowPlacement)>;
+
+#[derive(Default)]
+struct PlacementTracker {
+	last: Option<WindowPlacement>,
+	emitted: bool,
+}
+impl PlacementTracker {
+	fn reset_emission(&mut self) {
+		self.emitted = false;
+	}
+	fn record(&mut self, minimized: Option<bool>, outer_position: Option<(i32, i32)>, inner_size: (u32, u32), scale_factor: f64) {
+		if minimized == Some(true) || inner_size.0 == 0 || inner_size.1 == 0 || !scale_factor.is_finite() || scale_factor <= 0. {
+			return;
+		}
+		self.last = Some(WindowPlacement {
+			outer_position,
+			inner_size,
+			scale_factor,
+		});
+	}
+	fn record_window(&mut self, window: &Window) {
+		let size = window.inner_size();
+		self.record(
+			window.is_minimized(),
+			window.outer_position().ok().map(|p| (p.x, p.y)),
+			(size.width, size.height),
+			window.scale_factor(),
+		);
+	}
+	fn emit_once(&mut self, hook: &mut Option<PlacementHook>) -> Option<WindowPlacement> {
+		let placement = self.last;
+		if !self.emitted
+			&& let Some(p) = placement
+		{
+			self.emitted = true;
+			if let Some(callback) = hook.as_mut() {
+				callback(p);
+			}
+		}
+		placement
+	}
+}
+
 pub struct Options<K> {
 	pub attributes: WindowAttributes,
 	/// Minimum content width, in logical pixels. Height follows the declarations.
@@ -38,6 +94,7 @@ pub struct Options<K> {
 	/// Optional observation hook after present. Receives the cumulative frame count.
 	pub presented: Option<fn(u64)>,
 	pub style: PanelStyle<K>,
+	placement_exit: Option<PlacementHook>,
 }
 impl<K> Options<K> {
 	pub fn new(title: &str, width: u32) -> Self {
@@ -48,7 +105,14 @@ impl<K> Options<K> {
 			background: 0xf2f5fa,
 			presented: None,
 			style: PanelStyle::default(),
+			placement_exit: None,
 		}
+	}
+	/// Register a callback invoked once on window exit or suspension with the last
+	/// non-minimized window placement. Does not fire during interactive moves or resizes.
+	pub fn on_placement_exit(mut self, hook: impl FnMut(WindowPlacement) + 'static) -> Self {
+		self.placement_exit = Some(Box::new(hook));
+		self
 	}
 }
 /// Publish changes in host-owned storage before notifying. Notifications coalesce.
@@ -88,6 +152,7 @@ pub enum Response<R> {
 pub struct Finished<R> {
 	pub value: Option<R>,
 	pub frames: u64,
+	pub placement: Option<WindowPlacement>,
 }
 pub type Host<K> = DialogHost<K, Arc<Run>>;
 /// Launch with system fonts (features: native, system-fonts).
@@ -132,11 +197,12 @@ pub fn run<K: Copy + Eq, R>(
 /// Inspect host.top() before handling actions or close requests. Unhandled
 /// keys are delivered only to the modal handler, never to the root.
 pub fn run_dialogs<K: Copy + Eq, R>(
-	options: Options<K>,
+	mut options: Options<K>,
 	form: &mut Form<K>,
 	fonts: &mut Fonts,
 	mut hook: impl FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Response<R>,
 ) -> Result<Finished<R>> {
+	let placement_exit = options.placement_exit.take();
 	let mut router = Host::default();
 	router.router.style = options.style;
 	let events = EventLoop::new()?;
@@ -154,6 +220,7 @@ pub fn run_dialogs<K: Copy + Eq, R>(
 		return Ok(Finished {
 			value: Some(value),
 			frames: 0,
+			placement: None,
 		});
 	}
 
@@ -173,9 +240,16 @@ pub fn run_dialogs<K: Copy + Eq, R>(
 		dirty: true,
 		occluded: false,
 		error: None,
-		finished: Finished { value: None, frames: 0 },
+		placement: PlacementTracker::default(),
+		placement_exit,
+		finished: Finished {
+			value: None,
+			frames: 0,
+			placement: None,
+		},
 	};
 	let result = events.run_app(&mut app);
+	app.finish_placement();
 	while app.router.close(app.form).is_some() {}
 	result?;
 	if let Some(error) = app.error {
@@ -204,19 +278,9 @@ struct App<'a, K, R, F> {
 	dirty: bool,
 	occluded: bool,
 	error: Option<Box<dyn std::error::Error>>,
+	placement: PlacementTracker,
+	placement_exit: Option<PlacementHook>,
 	finished: Finished<R>,
-}
-struct Measure<'a>(&'a mut Fonts);
-impl Surface for Measure<'_> {
-	fn clipped<R>(&mut self, _: Bounds, draw: impl FnOnce(&mut Self) -> R) -> std::result::Result<R, Error> {
-		Ok(draw(self))
-	}
-	type Text = Arc<Run>;
-	fn prepare(&mut self, t: &str, size: f32, h: f32, mode: Mode) -> std::result::Result<Self::Text, Error> {
-		self.0.prepare(t, size, h, mode)
-	}
-	fn rect(&mut self, _: Bounds, _: f32, _: u32, _: f32) {}
-	fn text(&mut self, _: Bounds, _: &Self::Text, _: u32, _: f32) {}
 }
 impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Response<R>> App<'_, K, R, F> {
 	fn pane_height(&self) -> f32 {
@@ -241,7 +305,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		let width = self.options.width as f32;
 		let h = self
 			.router
-			.measure_height(self.form, width, &mut Measure(self.fonts))
+			.measure_height(self.form, width, &mut self.fonts.measure())
 			.map_err(|e| format!("Form size: {e:?}"))?;
 		let pad = 2. * self.options.margin as f32;
 		let initial = LogicalSize::new(width + self.extra() + pad + 1., h.max(self.pane_height()).ceil() + pad + 1.);
@@ -256,9 +320,17 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		self.router.active_mut(self.form).set_active(window.has_focus());
 		self.occluded = false;
 		self.dirty = true;
+		self.placement.reset_emission();
+		self.placement.record_window(&window);
 		window.request_redraw();
 		self.output = Some(Output { window, surface });
 		Ok(())
+	}
+	fn finish_placement(&mut self) {
+		if let Some(out) = &self.output {
+			self.placement.record_window(&out.window);
+		}
+		self.finished.placement = self.placement.emit_once(&mut self.placement_exit);
 	}
 	fn update(&mut self, events: &ActiveEventLoop, message: Event<'_, K>, redraw: bool) {
 		let refresh = matches!(message, Event::Refresh);
@@ -271,6 +343,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		match result {
 			Response::Exit(value) => {
 				self.finished.value = Some(value);
+				self.finish_placement();
 				events.exit();
 			}
 			_ => self.request(redraw || matches!(result, Response::Redraw)),
@@ -306,8 +379,12 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 			return Ok(());
 		}
 		if matches!(event, Destroyed) {
+			self.finish_placement();
 			events.exit();
 			return Ok(());
+		}
+		if matches!(event, Moved(_) | Resized(_) | ScaleFactorChanged { .. }) {
+			self.placement.record_window(window);
 		}
 		if let Occluded(hidden) = event {
 			self.occluded = hidden;
@@ -343,7 +420,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 				.measure_height(
 					self.form,
 					if composed { b.w } else { b.w.max(self.options.width as f32) },
-					&mut Measure(self.fonts),
+					&mut self.fonts.measure(),
 				)
 				.map_err(|e| format!("Form size: {e:?}"))?;
 			if composed && b.h < required {
@@ -434,7 +511,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		}
 		if self.dirty && matches!(event, MouseInput { .. } | CursorMoved { .. } | MouseWheel { .. }) {
 			self.router
-				.paint(self.form, b, &mut Measure(self.fonts))
+				.paint(self.form, b, &mut self.fonts.measure())
 				.map_err(|e| format!("Form layout: {e:?}"))?;
 			self.dirty = false;
 		}
@@ -485,6 +562,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		if let Some(o) = &self.output {
 			self.router.sync_ime(self.form, &o.window);
 		}
+		self.finish_placement();
 		self.output = None;
 	}
 	fn user_event(&mut self, events: &ActiveEventLoop, _: ()) {
@@ -511,5 +589,61 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 			self.error = Some(e);
 			events.exit()
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::cell::RefCell;
+
+	#[test]
+	fn placement_tracker_preserves_last_valid_and_emits_once() {
+		let seen = Rc::new(RefCell::new(Vec::new()));
+		let seen_cb = seen.clone();
+		let mut hook: Option<PlacementHook> = Some(Box::new(move |p| seen_cb.borrow_mut().push(p)));
+		let mut tracker = PlacementTracker::default();
+
+		// Empty tracker never invokes callback.
+		assert_eq!(tracker.emit_once(&mut hook), None);
+		assert!(seen.borrow().is_empty());
+
+		// Normal updates record without invoking callback.
+		tracker.record(Some(false), Some((120, 80)), (640, 480), 1.5);
+		tracker.record(None, Some((200, 140)), (800, 600), 1.25);
+		assert!(seen.borrow().is_empty());
+
+		// Minimized, zero-sized, and invalid-scale snapshots are ignored.
+		tracker.record(Some(true), Some((-32000, -32000)), (160, 28), 1.25);
+		tracker.record(Some(false), Some((0, 0)), (0, 600), 1.25);
+		tracker.record(Some(false), Some((0, 0)), (800, 0), 1.25);
+		tracker.record(Some(false), Some((0, 0)), (800, 600), 0.0);
+		tracker.record(Some(false), Some((0, 0)), (800, 600), f64::NAN);
+
+		let expected = WindowPlacement {
+			outer_position: Some((200, 140)),
+			inner_size: (800, 600),
+			scale_factor: 1.25,
+		};
+		assert_eq!(tracker.emit_once(&mut hook), Some(expected));
+		assert_eq!(tracker.emit_once(&mut hook), Some(expected));
+		assert_eq!(seen.borrow().as_slice(), &[expected]);
+
+		// Re-opening after suspend resets emission and accepts None position (e.g. Wayland).
+		tracker.reset_emission();
+		tracker.record(Some(false), None, (1024, 768), 2.0);
+		let wayland = WindowPlacement {
+			outer_position: None,
+			inner_size: (1024, 768),
+			scale_factor: 2.0,
+		};
+		assert_eq!(tracker.emit_once(&mut hook), Some(wayland));
+		assert_eq!(seen.borrow().as_slice(), &[expected, wayland]);
+	}
+
+	#[test]
+	fn options_builder_attaches_placement_exit_hook() {
+		let options = Options::<u32>::new("Test", 360).on_placement_exit(|_| {});
+		assert!(options.placement_exit.is_some());
 	}
 }

@@ -26,7 +26,11 @@ use ab_glyph::{Font, ScaleFont, point};
 use std::{collections::VecDeque, sync::Arc};
 use unuit::Bounds;
 
+#[cfg(feature = "expressive")]
+mod expressive;
 mod picture;
+#[cfg(feature = "expressive")]
+pub use expressive::PolyPoint;
 /// Borrowed top-down 0x00RRGGBB pixels. Stride is in pixels.
 #[derive(Clone, Copy)]
 pub struct Rgb<'a> {
@@ -372,16 +376,20 @@ impl<'a> Canvas<'a> {
 		self.scissor = old;
 		result
 	}
-	/// Darken the existing frame before painting a modal dialog.
-	#[cfg(feature = "native")]
-	pub(crate) fn shade(&mut self) {
+	/// Darken the active scissor region with a tinted scrim before painting a modal dialog.
+	pub fn shade(&mut self) {
+		self.shade_with(0x0b1425, 0.35);
+	}
+	/// Blend the active scissor region toward a `0x00RRGGBB` color with `alpha` clamped to `[0, 1]`.
+	pub fn shade_with(&mut self, color: u32, alpha: f32) {
 		let [l, t, r, b] = self.scissor;
-		if r <= l {
+		if r <= l || t >= b || !alpha.is_finite() || alpha <= 0. {
 			return;
 		}
+		let color = color & 0xffffff;
 		for y in t..b {
 			for pixel in &mut self.pixels[y * self.width + l..y * self.width + r] {
-				*pixel = blend(*pixel, 0x0b1425, 0.35);
+				*pixel = blend(*pixel, color, alpha);
 			}
 		}
 	}
@@ -585,7 +593,11 @@ impl<'a> Canvas<'a> {
 			for x in l..r {
 				let dx = (x as f32 + 0.5) * inv_scale - cx;
 				let dist = dx.hypot(dy);
-				let d = if stroke > 0. { (dist - radius).abs() - half_stroke } else { dist - radius };
+				let d = if stroke > 0. {
+					(dist - radius).abs() - half_stroke
+				} else {
+					dist - radius
+				};
 				let cov = (0.5 - d * self.scale).clamp(0., 1.);
 				if cov > 0. {
 					let p = &mut self.pixels[y * self.width + x];
@@ -645,7 +657,9 @@ impl<'a> Canvas<'a> {
 			|| rgba.len() < needed
 			|| dst.w <= 0.
 			|| dst.h <= 0.
-			|| ![dst.x, dst.y, dst.w, dst.h, dst.right(), dst.bottom()].iter().all(|v| v.is_finite())
+			|| ![dst.x, dst.y, dst.w, dst.h, dst.right(), dst.bottom()]
+				.iter()
+				.all(|v| v.is_finite())
 		{
 			return Err(Error::InvalidMetric);
 		}
@@ -688,11 +702,7 @@ impl<'a> Canvas<'a> {
 				let w10 = fx * (1. - fy) * p10[3];
 				let w01 = (1. - fx) * fy * p01[3];
 				let w11 = fx * fy * p11[3];
-				let a = ((1. - fx) * (1. - fy) * p00[3]
-					+ fx * (1. - fy) * p10[3]
-					+ (1. - fx) * fy * p01[3]
-					+ fx * fy * p11[3])
-					* op;
+				let a = ((1. - fx) * (1. - fy) * p00[3] + fx * (1. - fy) * p10[3] + (1. - fx) * fy * p01[3] + fx * fy * p11[3]) * op;
 				let w_sum = w00 + w10 + w01 + w11;
 				if a > 0. && w_sum > 1e-6 {
 					let cr = ((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) / w_sum)
@@ -827,8 +837,27 @@ impl Surface for Canvas<'_> {
 	}
 }
 
+/// Measurement-only [`Surface`] backed by [`Fonts`], requiring no pixel buffer.
+pub struct Measure<'a>(&'a mut Fonts);
+impl Surface for Measure<'_> {
+	type Text = Arc<Run>;
+	fn clipped<R>(&mut self, _: Bounds, draw: impl FnOnce(&mut Self) -> R) -> Result<R, Error> {
+		Ok(draw(self))
+	}
+	fn prepare(&mut self, text: &str, size: f32, height: f32, mode: Mode) -> Result<Self::Text, Error> {
+		self.0.prepare(text, size, height, mode)
+	}
+	fn rect(&mut self, _: Bounds, _: f32, _: u32, _: f32) {}
+	fn text(&mut self, _: Bounds, _: &Self::Text, _: u32, _: f32) {}
+}
+
 impl Fonts {
-	pub(crate) fn prepare(&mut self, text: &str, size: f32, height: f32, mode: Mode) -> Result<Arc<Run>, Error> {
+	/// Return a measurement-only [`Surface`] that computes layout metrics without a pixel buffer.
+	pub fn measure(&mut self) -> Measure<'_> {
+		Measure(self)
+	}
+	/// Shape and cache a single text run for measurement or drawing via [`Surface`].
+	pub fn prepare(&mut self, text: &str, size: f32, height: f32, mode: Mode) -> Result<Arc<Run>, Error> {
 		if let Some(hit) = self
 			.runs
 			.iter()
@@ -850,5 +879,69 @@ impl Fonts {
 		}
 		self.runs.push_back(run.clone());
 		Ok(run)
+	}
+}
+
+#[cfg(test)]
+mod api_tests {
+	use super::*;
+
+	#[test]
+	fn shade_and_shade_with_respect_clip_and_alpha() {
+		let bg = 0xf0f2f5;
+		let mut out = vec![bg; 10 * 10];
+		let mut fonts = Fonts {
+			faces: vec![],
+			digit_em: None,
+			runs: VecDeque::new(),
+		};
+		let mut c = Canvas::new(&mut out, 10, 1., &mut fonts).unwrap();
+		c.clipped(unuit::area(2., 2., 4., 4.), |c| c.shade()).unwrap();
+		assert_eq!(c.pixels[0], bg);
+		assert_eq!(c.pixels[3 * 10 + 3], blend(bg, 0x0b1425, 0.35));
+		assert_eq!(c.pixels[6 * 10 + 6], bg);
+
+		// Non-positive and non-finite alpha leave pixels unchanged.
+		c.shade_with(0x000000, 0.);
+		c.shade_with(0x000000, -0.5);
+		c.shade_with(0x000000, f32::NAN);
+		assert_eq!(c.pixels[0], bg);
+		assert_eq!(c.pixels[3 * 10 + 3], blend(bg, 0x0b1425, 0.35));
+
+		// Alpha > 1 clamps to 1 and masks high byte of color.
+		c.clipped(unuit::area(0., 0., 2., 2.), |c| c.shade_with(0xff112233, 2.0)).unwrap();
+		assert_eq!(c.pixels[0], 0x112233);
+		assert_eq!(c.pixels[2], bg);
+	}
+
+	#[test]
+	fn fonts_prepare_and_measure_work_without_pixel_buffer() {
+		let mut fonts = Fonts {
+			faces: vec![],
+			digit_em: None,
+			runs: VecDeque::new(),
+		};
+		let run = fonts.prepare("", 14., 20., Mode::Natural).unwrap();
+		assert_eq!(run.plan().original(), "");
+		let mut measure = fonts.measure();
+		let prepared = measure.prepare("", 14., 20., Mode::Natural).unwrap();
+		assert_eq!(prepared.plan().original(), "");
+		measure
+			.clipped(unuit::area(0., 0., 10., 10.), |m| {
+				m.rect(unuit::area(0., 0., 5., 5.), 0., 0, 0.);
+				m.text(unuit::area(0., 0., 5., 5.), &prepared, 0, 0.);
+			})
+			.unwrap();
+	}
+
+	#[cfg(feature = "system-fonts")]
+	#[test]
+	fn fonts_measure_computes_form_height() {
+		let Ok(mut fonts) = Fonts::system() else {
+			return;
+		};
+		let mut form = crate::Form::declare([crate::Input::new(1, "Name"), crate::Input::new(2, "Path")]).unwrap();
+		let h = form.measure_panel(320., Default::default(), &mut fonts.measure()).unwrap();
+		assert!(h > 0.);
 	}
 }
