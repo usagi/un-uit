@@ -93,12 +93,82 @@ impl Fonts {
 		self.add_fallback(font.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no outline for U+{:04X}", ch as u32)))?);
 		Ok(true)
 	}
+	/// Load the platform's color emoji fallback font once (`COLR` v0 + `CPAL` on Windows,
+	/// `CBDT`/`CBLC` PNG or `COLR` v0 via `fc-match` on Linux, `sbix` PNG on macOS).
+	/// Returns `Ok(false)` if a color emoji font is already installed.
+	#[cfg(feature = "color-emoji")]
+	pub fn ensure_color_emoji(&mut self) -> io::Result<bool> {
+		if self.has_color_emoji() {
+			return Ok(false);
+		}
+		#[cfg(target_os = "windows")]
+		let loaded = {
+			let path = PathBuf::from(std::env::var_os("WINDIR").ok_or(io::ErrorKind::NotFound)?)
+				.join("Fonts")
+				.join("seguiemj.ttf");
+			let data = std::fs::read(&path)?;
+			if !Self::has_color_emoji_bytes(&data, 0) {
+				return Err(io::Error::new(io::ErrorKind::InvalidData, "missing color emoji table"));
+			}
+			self.add_color_fallback(data, 0)?;
+			true
+		};
+		#[cfg(target_os = "linux")]
+		let loaded = {
+			use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
+			let mut found = false;
+			for pat in ["emoji", "Noto Color Emoji", "Twemoji", "Noto Emoji"] {
+				let Ok(out) = Command::new("fc-match").args(["-f", "%{index}:%{file}", pat]).output() else {
+					continue;
+				};
+				if !out.status.success() {
+					continue;
+				}
+				let bytes = out.stdout;
+				let Some(sep) = bytes.iter().position(|v| *v == b':') else {
+					continue;
+				};
+				let Some(index) = std::str::from_utf8(&bytes[..sep]).ok().and_then(|v| v.parse::<u32>().ok()) else {
+					continue;
+				};
+				let path = PathBuf::from(OsStr::from_bytes(&bytes[sep + 1..]));
+				let Ok(data) = std::fs::read(&path) else {
+					continue;
+				};
+				if Self::has_color_emoji_bytes(&data, index) && self.add_color_fallback(data, index).is_ok() {
+					found = true;
+					break;
+				}
+			}
+			if !found {
+				return Err(io::Error::new(io::ErrorKind::NotFound, "no color emoji font found"));
+			}
+			true
+		};
+		#[cfg(target_os = "macos")]
+		let loaded = {
+			let data = std::fs::read("/System/Library/Fonts/Apple Color Emoji.ttc")?;
+			if !Self::has_color_emoji_bytes(&data, 0) {
+				return Err(io::Error::new(io::ErrorKind::InvalidData, "missing color emoji table"));
+			}
+			self.add_color_fallback(data, 0)?;
+			true
+		};
+		#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+		let loaded: bool = return Err(io::Error::from(io::ErrorKind::Unsupported));
+		Ok(loaded)
+	}
 	/// Select a Latin UI face and a Japanese fallback once. Linux uses fc-match.
+	/// When the optional `color-emoji` feature is enabled, also attempts to load
+	/// a platform color emoji fallback (`COLR` v0, `CBDT`/`CBLC` PNG, or `sbix` PNG;
+	/// non-fatal if absent).
 	/// Use system_latin() for Latin-only installations. Explicit Fonts::new and
 	/// add_fallback bypass platform discovery entirely.
 	pub fn system() -> io::Result<Self> {
 		let mut fonts = Self::system_latin()?;
 		fonts.ensure_japanese()?;
+		#[cfg(feature = "color-emoji")]
+		let _ = fonts.ensure_color_emoji();
 		Ok(fonts)
 	}
 	pub fn system_latin() -> io::Result<Self> {

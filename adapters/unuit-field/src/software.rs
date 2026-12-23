@@ -26,6 +26,8 @@ use ab_glyph::{Font, ScaleFont, point};
 use std::{collections::VecDeque, sync::Arc};
 use unuit::Bounds;
 
+#[cfg(feature = "color-emoji")]
+mod color_emoji;
 #[cfg(feature = "expressive")]
 mod expressive;
 mod picture;
@@ -129,11 +131,7 @@ fn rgb_crop_scale_and_clip() {
 	let image = Rgb::new(&pixels, 3, 2, 4).unwrap().crop([1, 0, 2, 2]).unwrap();
 	assert!(image.crop([usize::MAX, 0, 1, 1]).is_err());
 	let mut out = [0; 16];
-	let mut fonts = Fonts {
-		faces: vec![],
-		digit_em: None,
-		runs: VecDeque::new(),
-	};
+	let mut fonts = Fonts::empty_for_test();
 	let mut c = Canvas::new(&mut out, 4, 2., &mut fonts).unwrap();
 	c.clipped(unuit::area(0.5, 0., 1., 2.), |c| c.blit(image, unuit::area(0., 0., 2., 2.), 255))
 		.unwrap()
@@ -165,11 +163,7 @@ fn expressive_primitives_blend_clip_and_validate() {
 	assert_eq!(mix_rgb(0x102030, 0x405060, 2.), 0x405060);
 
 	let mut out = vec![0u32; 20 * 20];
-	let mut fonts = Fonts {
-		faces: vec![],
-		digit_em: None,
-		runs: VecDeque::new(),
-	};
+	let mut fonts = Fonts::empty_for_test();
 	let mut c = Canvas::new(&mut out, 20, 1., &mut fonts).unwrap();
 	c.fill_bg(0x101010);
 	assert!(c.pixels.iter().all(|&p| p == 0x101010));
@@ -227,40 +221,159 @@ impl Prepared for Run {
 		&self.plan
 	}
 }
+#[cfg(feature = "color-emoji")]
+enum GlyphSource {
+	Outline(usize, u16),
+	Bitmap(usize, u16),
+}
+
 /// Retain per window. Up to 32 recent runs, including input, are cached.
 /// Clear on context changes. Keep sensitive text out of this cache.
 pub struct Fonts {
 	faces: Vec<FontArc>,
+	#[cfg(feature = "color-emoji")]
+	color_tables: Vec<Option<color_emoji::ColrTable>>,
+	#[cfg(feature = "color-emoji")]
+	bitmap_faces: Vec<color_emoji::BitmapEmojiFace>,
 	digit_em: Option<f32>,
 	runs: VecDeque<Arc<Run>>,
 }
 impl Fonts {
-	#[cfg(all(test, feature = "shell"))]
-	pub(crate) fn shapes_only() -> Self {
+	#[cfg(test)]
+	pub(crate) fn empty_for_test() -> Self {
 		Self {
 			faces: Vec::new(),
+			#[cfg(feature = "color-emoji")]
+			color_tables: Vec::new(),
+			#[cfg(feature = "color-emoji")]
+			bitmap_faces: Vec::new(),
 			digit_em: None,
 			runs: VecDeque::new(),
 		}
 	}
+	#[cfg(all(test, feature = "shell"))]
+	pub(crate) fn shapes_only() -> Self {
+		Self::empty_for_test()
+	}
 	pub fn new(primary: FontArc) -> Self {
 		Self {
 			faces: vec![primary],
+			#[cfg(feature = "color-emoji")]
+			color_tables: vec![None],
+			#[cfg(feature = "color-emoji")]
+			bitmap_faces: Vec::new(),
 			digit_em: None,
 			runs: VecDeque::new(),
 		}
 	}
 	pub fn add_fallback(&mut self, font: FontArc) {
 		self.faces.push(font);
+		#[cfg(feature = "color-emoji")]
+		self.color_tables.push(None);
 		if self.digit_em.is_some() {
 			self.tabular_digits(true);
 		}
 		self.clear();
 	}
+	/// Register a fallback font from raw SFNT/TTC bytes, enabling `COLR` v0 + `CPAL`
+	/// vector color emoji or `CBDT`/`CBLC`/`sbix` PNG bitmap color emoji if present.
+	#[cfg(feature = "color-emoji")]
+	pub fn add_color_fallback(&mut self, data: Vec<u8>, index: u32) -> std::io::Result<()> {
+		if let Some(colr) = color_emoji::ColrTable::parse(&data, index) {
+			let font = ab_glyph::FontVec::try_from_vec_and_index(data, index)
+				.map(FontArc::from)
+				.map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Unreadable color font"))?;
+			self.faces.push(font);
+			self.color_tables.push(Some(colr));
+		} else if color_emoji::BitmapEmojiFace::has_bitmap_table(&data, index) {
+			let face = color_emoji::BitmapEmojiFace::parse(data, index)
+				.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "Unreadable bitmap emoji font"))?;
+			self.bitmap_faces.push(face);
+		} else {
+			let font = ab_glyph::FontVec::try_from_vec_and_index(data, index)
+				.map(FontArc::from)
+				.map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Unreadable color font"))?;
+			self.faces.push(font);
+			self.color_tables.push(None);
+		}
+		if self.digit_em.is_some() {
+			self.tabular_digits(true);
+		}
+		self.clear();
+		Ok(())
+	}
+	#[cfg(all(feature = "color-emoji", feature = "system-fonts"))]
+	pub(crate) fn has_color_emoji(&self) -> bool {
+		self.color_tables.iter().any(Option::is_some) || !self.bitmap_faces.is_empty()
+	}
+	#[cfg(all(feature = "color-emoji", feature = "system-fonts"))]
+	pub(crate) fn has_color_emoji_bytes(data: &[u8], index: u32) -> bool {
+		color_emoji::ColrTable::parse(data, index).is_some() || color_emoji::BitmapEmojiFace::has_bitmap_table(data, index)
+	}
 	/// Return the first uncovered visible character, without substituting it.
 	pub fn missing(&self, text: &str) -> Option<char> {
-		text.chars()
-			.find(|&c| !c.is_control() && self.faces.iter().all(|f| f.glyph_id(c).0 == 0))
+		#[cfg(not(feature = "color-emoji"))]
+		{
+			text.chars()
+				.find(|&c| !c.is_control() && self.faces.iter().all(|f| f.glyph_id(c).0 == 0))
+		}
+		#[cfg(feature = "color-emoji")]
+		{
+			let mut iter = text.char_indices().peekable();
+			while let Some((i, c)) = iter.next() {
+				if c.is_control() || color_emoji::is_ignored_emoji_format(c) {
+					continue;
+				}
+				// Regional indicator pair (country flag ligature).
+				if ('\u{1f1e6}'..='\u{1f1ff}').contains(&c)
+					&& let Some(&(ni, nc)) = iter.peek()
+					&& ('\u{1f1e6}'..='\u{1f1ff}').contains(&nc)
+				{
+					let end = ni + nc.len_utf8();
+					if self.resolve_cluster(&text[i..end]).is_some() {
+						iter.next();
+						continue;
+					}
+				}
+				// ZWJ / tag / VS-decorated sequence ligature (e.g. subdivision & ZWJ flags).
+				if iter
+					.peek()
+					.is_some_and(|&(_, nc)| matches!(nc, '\u{fe0e}' | '\u{fe0f}' | '\u{200d}' | '\u{e0020}'..='\u{e007f}'))
+				{
+					let mut look = iter.clone();
+					let mut end = i + c.len_utf8();
+					let mut saw_seq = false;
+					while let Some((ni, nc)) = look.next() {
+						if matches!(nc, '\u{fe0e}' | '\u{fe0f}' | '\u{e0020}'..='\u{e007f}') {
+							end = ni + nc.len_utf8();
+							saw_seq |= matches!(nc, '\u{e0020}'..='\u{e007f}');
+						} else if nc == '\u{200d}' {
+							end = ni + nc.len_utf8();
+							saw_seq = true;
+							if let Some((ji, jc)) = look.next() {
+								end = ji + jc.len_utf8();
+							}
+						} else {
+							break;
+						}
+					}
+					if saw_seq && self.resolve_cluster(&text[i..end]).is_some() {
+						while iter.peek().is_some_and(|&(pi, _)| pi < end) {
+							iter.next();
+						}
+						continue;
+					}
+				}
+				if self.faces.iter().any(|f| f.glyph_id(c).0 != 0) {
+					continue;
+				}
+				if self.bitmap_faces.iter().any(|b| b.glyph_id(c).is_some()) {
+					continue;
+				}
+				return Some(c);
+			}
+			None
+		}
 	}
 	/// Align ASCII digits even in a proportional font. Metrics and drawing
 	/// use the same advance. Invalidate previously painted placements on change.
@@ -287,9 +400,67 @@ impl Fonts {
 	pub fn clear(&mut self) {
 		self.runs.clear();
 	}
-	fn face(&self, c: char, size: f32) -> ab_glyph::PxScaleFont<&FontArc> {
-		let f = self.faces.iter().find(|f| f.glyph_id(c).0 != 0).unwrap_or(&self.faces[0]);
+	#[cfg(feature = "color-emoji")]
+	fn resolve_cluster(&self, cluster: &str) -> Option<GlyphSource> {
+		cluster.chars().nth(1)?;
+		for (i, f) in self.faces.iter().enumerate() {
+			if let Some(colr) = self.color_tables.get(i).and_then(Option::as_ref)
+				&& let Some(gid) = colr.resolve_ligature(cluster, |c| Some(f.glyph_id(c).0).filter(|&g| g != 0))
+				&& gid != 0
+			{
+				return Some(GlyphSource::Outline(i, gid));
+			}
+		}
+		for (bi, b) in self.bitmap_faces.iter().enumerate() {
+			if let Some(gid) = b.resolve_ligature(cluster) {
+				return Some(GlyphSource::Bitmap(bi, gid));
+			}
+		}
+		None
+	}
+	#[cfg(feature = "color-emoji")]
+	fn resolve_char(&self, c: char, prefer_color: bool) -> GlyphSource {
+		if prefer_color {
+			if let Some((idx, gid)) = self.faces.iter().enumerate().find_map(|(i, f)| {
+				let gid = f.glyph_id(c).0;
+				(gid != 0 && self.color_tables.get(i).and_then(Option::as_ref).is_some_and(|t| t.contains(gid))).then_some((i, gid))
+			}) {
+				return GlyphSource::Outline(idx, gid);
+			}
+			if let Some((bi, gid)) = self
+				.bitmap_faces
+				.iter()
+				.enumerate()
+				.find_map(|(i, b)| b.glyph_id(c).map(|g| (i, g)))
+			{
+				return GlyphSource::Bitmap(bi, gid);
+			}
+		}
+		if let Some((idx, gid)) = self.faces.iter().enumerate().find_map(|(i, f)| {
+			let gid = f.glyph_id(c).0;
+			(gid != 0).then_some((i, gid))
+		}) {
+			return GlyphSource::Outline(idx, gid);
+		}
+		if let Some((bi, gid)) = self
+			.bitmap_faces
+			.iter()
+			.enumerate()
+			.find_map(|(i, b)| b.glyph_id(c).map(|g| (i, g)))
+		{
+			return GlyphSource::Bitmap(bi, gid);
+		}
+		GlyphSource::Outline(0, 0)
+	}
+	fn face_index(&self, c: char) -> usize {
+		self.faces.iter().position(|f| f.glyph_id(c).0 != 0).unwrap_or(0)
+	}
+	fn scaled_face(&self, index: usize, size: f32) -> ab_glyph::PxScaleFont<&FontArc> {
+		let f = &self.faces[index];
 		f.as_scaled(size * f.height_unscaled() / f.units_per_em().unwrap_or(f.height_unscaled()))
+	}
+	fn face(&self, c: char, size: f32) -> ab_glyph::PxScaleFont<&FontArc> {
+		self.scaled_face(self.face_index(c), size)
 	}
 }
 pub struct Canvas<'a> {
@@ -774,8 +945,118 @@ impl Surface for Canvas<'_> {
 				if x >= r as f32 {
 					break;
 				}
-				for ch in run.plan.display()[range].chars() {
-					let f = self.fonts.face(ch, run.size * z);
+				let text_slice = &run.plan.display()[range];
+				#[cfg(feature = "color-emoji")]
+				if let Some(src) = self.fonts.resolve_cluster(text_slice) {
+					match src {
+						GlyphSource::Bitmap(bi, gid) => {
+							let p_adv = self.fonts.bitmap_faces[bi].advance(gid, run.size * z);
+							let l_adv = p_adv / z;
+							let lx = x / z;
+							if let Some(bmp) = self.fonts.bitmap_faces[bi].decode(gid, run.size * z)
+								&& bmp.height > 0
+							{
+								let max_h = run.size.min(run.height);
+								let aspect = bmp.width as f32 / bmp.height as f32;
+								let (dw, dh) = if max_h * aspect > l_adv {
+									(l_adv, (l_adv / aspect).min(max_h))
+								} else {
+									(max_h * aspect, max_h)
+								};
+								let dst = unuit::area(lx + (l_adv - dw) * 0.5, y - dh * 0.5, dw, dh);
+								let _ = self.clipped(b, |c| c.blit_rgba(&bmp.rgba, bmp.width, bmp.height, dst, 255));
+							}
+						}
+						GlyphSource::Outline(fi, gid) => {
+							let f = self.fonts.scaled_face(fi, run.size * z);
+							let glyph = ab_glyph::Glyph {
+								id: ab_glyph::GlyphId(gid),
+								scale: f.scale(),
+								position: point(x.round(), (y * z + (f.ascent() + f.descent()) * 0.5).round()),
+							};
+							if let Some(layers) = self.fonts.color_tables.get(fi).and_then(Option::as_ref).and_then(|t| t.layers(gid)) {
+								for layer in layers {
+									let layer_glyph = ab_glyph::Glyph {
+										id: ab_glyph::GlyphId(layer.glyph_id),
+										scale: glyph.scale,
+										position: glyph.position,
+									};
+									let (layer_rgb, layer_alpha) = match layer.color {
+										Some((rgb, alpha)) => (rgb, alpha as f32 / 255.),
+										None => (ink, 1.),
+									};
+									if layer_alpha <= 0. {
+										continue;
+									}
+									if let Some(outline) = f.outline_glyph(layer_glyph) {
+										if outline.px_bounds().max.x <= l as f32 {
+											continue;
+										}
+										let origin = outline.px_bounds().min;
+										outline.draw(|dx, dy, a| {
+											let px = origin.x as i64 + dx as i64;
+											let py = origin.y as i64 + dy as i64;
+											if (l as i64..r as i64).contains(&px) && (t as i64..bottom as i64).contains(&py) {
+												let pixel = &mut self.pixels[py as usize * self.width + px as usize];
+												*pixel = blend(*pixel, layer_rgb, a * layer_alpha);
+											}
+										});
+									}
+								}
+							} else if let Some(outline) = f.outline_glyph(glyph)
+								&& outline.px_bounds().max.x > l as f32
+							{
+								let origin = outline.px_bounds().min;
+								outline.draw(|dx, dy, a| {
+									let px = origin.x as i64 + dx as i64;
+									let py = origin.y as i64 + dy as i64;
+									if (l as i64..r as i64).contains(&px) && (t as i64..bottom as i64).contains(&py) {
+										let pixel = &mut self.pixels[py as usize * self.width + px as usize];
+										*pixel = blend(*pixel, ink, a);
+									}
+								});
+							}
+						}
+					}
+					continue;
+				}
+				for (idx, ch) in text_slice.char_indices() {
+					#[cfg(feature = "color-emoji")]
+					let face_idx = {
+						if color_emoji::is_ignored_emoji_format(ch) {
+							continue;
+						}
+						let prefer_color = text_slice[idx + ch.len_utf8()..].starts_with('\u{fe0f}');
+						match self.fonts.resolve_char(ch, prefer_color) {
+							GlyphSource::Outline(fi, _) => fi,
+							GlyphSource::Bitmap(bi, gid) => {
+								let p_adv = self.fonts.bitmap_faces[bi].advance(gid, run.size * z);
+								let l_adv = p_adv / z;
+								let lx = x / z;
+								x += p_adv;
+								if let Some(bmp) = self.fonts.bitmap_faces[bi].decode(gid, run.size * z)
+									&& bmp.height > 0
+								{
+									let max_h = run.size.min(run.height);
+									let aspect = bmp.width as f32 / bmp.height as f32;
+									let (dw, dh) = if max_h * aspect > l_adv {
+										(l_adv, (l_adv / aspect).min(max_h))
+									} else {
+										(max_h * aspect, max_h)
+									};
+									let dst = unuit::area(lx + (l_adv - dw) * 0.5, y - dh * 0.5, dw, dh);
+									let _ = self.clipped(b, |c| c.blit_rgba(&bmp.rgba, bmp.width, bmp.height, dst, 255));
+								}
+								continue;
+							}
+						}
+					};
+					#[cfg(not(feature = "color-emoji"))]
+					let face_idx = {
+						let _ = idx;
+						self.fonts.face_index(ch)
+					};
+					let f = self.fonts.scaled_face(face_idx, run.size * z);
 					let mut glyph = f.scaled_glyph(ch);
 					let natural = f.h_advance(glyph.id);
 					let advance = self.fonts.advance(ch, run.size * z, natural);
@@ -784,6 +1065,44 @@ impl Surface for Canvas<'_> {
 						(y * z + (f.ascent() + f.descent()) * 0.5).round(),
 					);
 					x += advance;
+					#[cfg(feature = "color-emoji")]
+					if let Some(layers) = self
+						.fonts
+						.color_tables
+						.get(face_idx)
+						.and_then(Option::as_ref)
+						.and_then(|t| t.layers(glyph.id.0))
+					{
+						for layer in layers {
+							let layer_glyph = ab_glyph::Glyph {
+								id: ab_glyph::GlyphId(layer.glyph_id),
+								scale: glyph.scale,
+								position: glyph.position,
+							};
+							let (layer_rgb, layer_alpha) = match layer.color {
+								Some((rgb, alpha)) => (rgb, alpha as f32 / 255.),
+								None => (ink, 1.),
+							};
+							if layer_alpha <= 0. {
+								continue;
+							}
+							if let Some(outline) = f.outline_glyph(layer_glyph) {
+								if outline.px_bounds().max.x <= l as f32 {
+									continue;
+								}
+								let origin = outline.px_bounds().min;
+								outline.draw(|dx, dy, a| {
+									let px = origin.x as i64 + dx as i64;
+									let py = origin.y as i64 + dy as i64;
+									if (l as i64..r as i64).contains(&px) && (t as i64..bottom as i64).contains(&py) {
+										let pixel = &mut self.pixels[py as usize * self.width + px as usize];
+										*pixel = blend(*pixel, layer_rgb, a * layer_alpha);
+									}
+								});
+							}
+						}
+						continue;
+					}
 					if let Some(outline) = f.outline_glyph(glyph) {
 						if outline.px_bounds().max.x <= l as f32 {
 							continue;
@@ -866,12 +1185,42 @@ impl Fonts {
 			return Ok(hit.clone());
 		}
 		let plan = Plan::new(text, mode, |s| {
-			s.chars()
-				.map(|c| {
-					let face = self.face(c, size);
-					self.advance(c, size, face.h_advance(face.glyph_id(c)))
-				})
-				.sum()
+			#[cfg(feature = "color-emoji")]
+			if let Some(src) = self.resolve_cluster(s) {
+				return match src {
+					GlyphSource::Outline(fi, gid) => {
+						let face = self.scaled_face(fi, size);
+						face.h_advance(ab_glyph::GlyphId(gid))
+					}
+					GlyphSource::Bitmap(bi, gid) => self.bitmap_faces[bi].advance(gid, size),
+				};
+			}
+			let mut total = 0.;
+			for (idx, c) in s.char_indices() {
+				#[cfg(feature = "color-emoji")]
+				{
+					if color_emoji::is_ignored_emoji_format(c) {
+						continue;
+					}
+					let prefer_color = s[idx + c.len_utf8()..].starts_with('\u{fe0f}');
+					match self.resolve_char(c, prefer_color) {
+						GlyphSource::Outline(fi, gid) => {
+							let face = self.scaled_face(fi, size);
+							total += self.advance(c, size, face.h_advance(ab_glyph::GlyphId(gid)));
+						}
+						GlyphSource::Bitmap(bi, gid) => {
+							total += self.bitmap_faces[bi].advance(gid, size);
+						}
+					}
+				}
+				#[cfg(not(feature = "color-emoji"))]
+				{
+					let _ = idx;
+					let face = self.scaled_face(self.face_index(c), size);
+					total += self.advance(c, size, face.h_advance(face.glyph_id(c)));
+				}
+			}
+			total
 		})?;
 		let run = Arc::new(Run { plan, size, height, mode });
 		if self.runs.len() == 32 {
@@ -890,11 +1239,7 @@ mod api_tests {
 	fn shade_and_shade_with_respect_clip_and_alpha() {
 		let bg = 0xf0f2f5;
 		let mut out = vec![bg; 10 * 10];
-		let mut fonts = Fonts {
-			faces: vec![],
-			digit_em: None,
-			runs: VecDeque::new(),
-		};
+		let mut fonts = Fonts::empty_for_test();
 		let mut c = Canvas::new(&mut out, 10, 1., &mut fonts).unwrap();
 		c.clipped(unuit::area(2., 2., 4., 4.), |c| c.shade()).unwrap();
 		assert_eq!(c.pixels[0], bg);
@@ -916,11 +1261,7 @@ mod api_tests {
 
 	#[test]
 	fn fonts_prepare_and_measure_work_without_pixel_buffer() {
-		let mut fonts = Fonts {
-			faces: vec![],
-			digit_em: None,
-			runs: VecDeque::new(),
-		};
+		let mut fonts = Fonts::empty_for_test();
 		let run = fonts.prepare("", 14., 20., Mode::Natural).unwrap();
 		assert_eq!(run.plan().original(), "");
 		let mut measure = fonts.measure();

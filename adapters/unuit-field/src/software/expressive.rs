@@ -427,14 +427,9 @@ mod tests {
 	use super::*;
 	use crate::software::Fonts;
 	use crate::standard::Surface;
-	use std::collections::VecDeque;
 
 	fn empty_fonts() -> Fonts {
-		Fonts {
-			faces: vec![],
-			digit_em: None,
-			runs: VecDeque::new(),
-		}
+		Fonts::empty_for_test()
 	}
 
 	#[test]
