@@ -1,0 +1,93 @@
+[package]
+name = "unuit-shell"
+version = "2.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/usagi/un-uit"
+exclude = ["examples/workbench.rs", "examples/workbench/**"]
+description = "Native CPU windowing host, multi-pane desktop shell, and declarative settings app for UNUIT"
+
+[features]
+default = ["system-fonts"]
+system-fonts = ["unuit-canvas/system-fonts", "unuit-ui/system-fonts"]
+data = ["unuit-ui/data"]
+secret = ["unuit-ui/secret"]
+i18n = ["unuit-ui/i18n"]
+i18n-toml = ["i18n", "unuit-ui/i18n-toml"]
+desktop = ["system-fonts", "data", "unuit-ui/workspace"]
+expressive = ["unuit-canvas/expressive", "unuit-ui/expressive"]
+color-emoji = ["unuit-canvas/color-emoji", "unuit-ui/color-emoji"]
+shaping = ["unuit-canvas/shaping", "unuit-ui/shaping"]
+repeat = ["unuit-ui/repeat"]
+live = [
+    "desktop",
+    "repeat",
+    "unuit-ui/live",
+    "dep:unuit-workbench",
+    "unuit-workbench/canvas",
+    "unuit-workbench/system-fonts",
+    "unuit-workbench/data",
+    "unuit-workbench/live",
+    "unuit-workbench/repeat",
+]
+
+[[example]]
+name = "native_form"
+
+[[example]]
+name = "profiles"
+required-features = ["system-fonts"]
+
+[[example]]
+name = "library"
+required-features = ["system-fonts"]
+
+[[example]]
+name = "workspace"
+required-features = ["desktop"]
+
+[[example]]
+name = "controls"
+required-features = ["system-fonts", "data"]
+
+[[example]]
+name = "assist"
+required-features = ["system-fonts", "data"]
+
+[[example]]
+name = "grid"
+required-features = ["system-fonts", "data"]
+
+[[example]]
+name = "studio"
+required-features = ["desktop", "secret"]
+
+[[example]]
+name = "commands"
+required-features = ["desktop"]
+
+[[example]]
+name = "desktop"
+required-features = ["desktop"]
+
+[[example]]
+name = "app"
+required-features = ["desktop"]
+
+[[example]]
+name = "workbench"
+required-features = ["desktop"]
+
+[dependencies]
+unuit = { version = "2.0.0", path = "../..", default-features = false, features = ["layout"] }
+unuit-canvas = { version = "2.0.0", path = "../unuit-canvas", default-features = false }
+unuit-ui = { version = "2.0.0", path = "../unuit-ui", default-features = false, features = ["forms", "canvas", "routing", "clipboard"] }
+unuit-workbench = { version = "2.0.0", path = "../unuit-workbench", optional = true, default-features = false }
+winit = { version = "0.30.13", default-features = false, features = ["x11", "rwh_06", "wayland", "wayland-dlopen"] }
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+arboard = { version = "3.7", default-features = false }
+
+[dev-dependencies]
+unuit-workbench = { version = "2.0.0", path = "../unuit-workbench", default-features = false, features = ["canvas", "system-fonts", "data"] }
+
+[lints]

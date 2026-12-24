@@ -53,12 +53,7 @@ impl Default for LayoutOptions {
 }
 
 /// Iteratively separate overlapping node rectangles while preserving relative reading order.
-pub fn resolve_overlaps(
-	nodes: &[LayoutNode],
-	positions: &mut BTreeMap<String, [f32; 2]>,
-	gap_x: f32,
-	gap_y: f32,
-) {
+pub fn resolve_overlaps(nodes: &[LayoutNode], positions: &mut BTreeMap<String, [f32; 2]>, gap_x: f32, gap_y: f32) {
 	if nodes.len() < 2 {
 		return;
 	}
@@ -84,12 +79,20 @@ pub fn resolve_overlaps(
 					let cb = [pb[0] + sb[0] * 0.5, pb[1] + sb[1] * 0.5];
 					if oy <= ox {
 						let shift = (oy * 0.5).ceil().max(1.0);
-						let dir = if ca[1] < cb[1] || (ca[1] == cb[1] && ida < idb) { -1.0 } else { 1.0 };
+						let dir = if ca[1] < cb[1] || (ca[1] == cb[1] && ida < idb) {
+							-1.0
+						} else {
+							1.0
+						};
 						positions.insert(ida.to_string(), [pa[0], (pa[1] + dir * shift).round()]);
 						positions.insert(idb.to_string(), [pb[0], (pb[1] - dir * shift).round()]);
 					} else {
 						let shift = (ox * 0.5).ceil().max(1.0);
-						let dir = if ca[0] < cb[0] || (ca[0] == cb[0] && ida < idb) { -1.0 } else { 1.0 };
+						let dir = if ca[0] < cb[0] || (ca[0] == cb[0] && ida < idb) {
+							-1.0
+						} else {
+							1.0
+						};
 						positions.insert(ida.to_string(), [(pa[0] + dir * shift).round(), pa[1]]);
 						positions.insert(idb.to_string(), [(pb[0] - dir * shift).round(), pb[1]]);
 					}
@@ -148,11 +151,7 @@ pub fn find_open_position(
 }
 
 /// Deterministic left-to-right DAG layout with Tarjan SCC cycle handling and barycenter ordering.
-pub fn layout_dag(
-	nodes: &[LayoutNode],
-	edges: &[LayoutEdge],
-	options: LayoutOptions,
-) -> BTreeMap<String, [f32; 2]> {
+pub fn layout_dag(nodes: &[LayoutNode], edges: &[LayoutEdge], options: LayoutOptions) -> BTreeMap<String, [f32; 2]> {
 	let mut positions = BTreeMap::new();
 	if nodes.is_empty() {
 		return positions;
@@ -190,10 +189,7 @@ pub fn layout_dag(
 		}
 	}
 
-	let comp_order: Vec<usize> = components
-		.iter()
-		.map(|c| c.iter().copied().min().unwrap_or(0))
-		.collect();
+	let comp_order: Vec<usize> = components.iter().map(|c| c.iter().copied().min().unwrap_or(0)).collect();
 
 	let mut ready: Vec<usize> = (0..components.len()).filter(|&ci| indegree[ci] == 0).collect();
 	ready.sort_by_key(|&ci| comp_order[ci]);
@@ -250,7 +246,12 @@ pub fn layout_dag(
 		}
 		next_x += col_w + options.column_gap;
 	}
-	resolve_overlaps(nodes, &mut positions, (options.column_gap * 0.3).max(24.0), (options.row_gap * 0.4).max(20.0));
+	resolve_overlaps(
+		nodes,
+		&mut positions,
+		(options.column_gap * 0.3).max(24.0),
+		(options.row_gap * 0.4).max(20.0),
+	);
 	positions
 }
 
@@ -275,11 +276,7 @@ pub fn layout_with_groups(
 	};
 	let mut grouped = HashSet::new();
 	for g in groups {
-		let members: Vec<usize> = g
-			.node_ids
-			.iter()
-			.filter_map(|id| node_index.get(id.as_str()).copied())
-			.collect();
+		let members: Vec<usize> = g.node_ids.iter().filter_map(|id| node_index.get(id.as_str()).copied()).collect();
 		for &m in &members {
 			grouped.insert(m);
 		}
@@ -408,11 +405,7 @@ pub fn layout_with_groups(
 }
 
 /// Compute tight visual bounding frames around each non-empty group.
-pub fn compute_group_bounds(
-	nodes: &[LayoutNode],
-	positions: &BTreeMap<String, [f32; 2]>,
-	groups: &[LayoutGroup],
-) -> Vec<GroupBounds> {
+pub fn compute_group_bounds(nodes: &[LayoutNode], positions: &BTreeMap<String, [f32; 2]>, groups: &[LayoutGroup]) -> Vec<GroupBounds> {
 	let node_map: HashMap<&str, &LayoutNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 	let pad_x = 22.0;
 	let pad_top = 44.0;

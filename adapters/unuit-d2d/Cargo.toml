@@ -1,6 +1,6 @@
 [package]
 name = "unuit-d2d"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/usagi/un-uit"
@@ -10,7 +10,7 @@ description = "Direct2D / DirectWrite offscreen rendering for UNUIT"
 widgets = ["unuit/widgets"]
 
 [target.'cfg(windows)'.dependencies]
-unuit = { version = "1.0.0", path = "../..", default-features = false }
+unuit = { version = "2.0.0", path = "../..", default-features = false }
 windows = { version = "0.62.2", features = [
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
@@ -21,3 +21,5 @@ windows-numerics = "0.3.1"
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.62.2", features = ["Win32_System_Threading"] }
+
+[lints]

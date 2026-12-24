@@ -1,8 +1,6 @@
 //! Interaction state machine for panning, zooming, selection, dragging, and wiring.
 
-use crate::model::{
-	FlowGroup, FlowNode, FlowScene, NodeButtonKind, PortSide, Viewport, estimate_node_size, port_world_pos,
-};
+use crate::model::{FlowGroup, FlowNode, FlowScene, NodeButtonKind, PortSide, Viewport, estimate_node_size, port_world_pos};
 use std::collections::BTreeMap;
 use unuit::{Bounds, area};
 
@@ -53,7 +51,11 @@ pub enum FlowCommand {
 	SelectGroup(Option<String>),
 	SelectEdges(Vec<String>),
 	CommitNodeMoves(Vec<(String, [f32; 2])>),
-	CommitGroupMove { group_id: String, dx: f32, dy: f32 },
+	CommitGroupMove {
+		group_id: String,
+		dx: f32,
+		dy: f32,
+	},
 	Connect {
 		from_node: String,
 		from_port: String,
@@ -252,9 +254,7 @@ impl FlowController {
 					return [node.pos[0] + delta[0], node.pos[1] + delta[1]];
 				}
 			}
-			DragState::MoveGroup { member_ids, delta, .. }
-				if member_ids.iter().any(|id| id == &node.id) =>
-			{
+			DragState::MoveGroup { member_ids, delta, .. } if member_ids.iter().any(|id| id == &node.id) => {
 				return [node.pos[0] + delta[0], node.pos[1] + delta[1]];
 			}
 			_ => {}
@@ -263,11 +263,7 @@ impl FlowController {
 	}
 
 	pub fn effective_positions_map(&self, scene: &FlowScene) -> BTreeMap<String, [f32; 2]> {
-		scene
-			.nodes
-			.iter()
-			.map(|n| (n.id.clone(), self.effective_node_pos(n)))
-			.collect()
+		scene.nodes.iter().map(|n| (n.id.clone(), self.effective_node_pos(n))).collect()
 	}
 
 	pub fn is_node_selected(&self, id: &str) -> bool {
@@ -357,11 +353,13 @@ impl FlowController {
 		// 1. HUD buttons
 		let hud = self.hud_buttons(canvas_rect);
 		if hud[0].0.contains(screen_pt[0], screen_pt[1]) {
-			self.viewport.zoom_at(canvas_rect, [canvas_rect.center().0, canvas_rect.center().1], 1.0 / 1.2);
+			self.viewport
+				.zoom_at(canvas_rect, [canvas_rect.center().0, canvas_rect.center().1], 1.0 / 1.2);
 			return cmds;
 		}
 		if hud[1].0.contains(screen_pt[0], screen_pt[1]) {
-			self.viewport.zoom_at(canvas_rect, [canvas_rect.center().0, canvas_rect.center().1], 1.2);
+			self.viewport
+				.zoom_at(canvas_rect, [canvas_rect.center().0, canvas_rect.center().1], 1.2);
 			return cmds;
 		}
 		if hud[2].0.contains(screen_pt[0], screen_pt[1]) {
@@ -744,9 +742,5 @@ fn hit_group(scene: &FlowScene, world_pt: [f32; 2]) -> Option<&FlowGroup> {
 }
 
 fn snap_val(v: f32, snap: f32) -> f32 {
-	if snap > 0.0 {
-		(v / snap).round() * snap
-	} else {
-		v.round()
-	}
+	if snap > 0.0 { (v / snap).round() * snap } else { v.round() }
 }

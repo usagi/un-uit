@@ -1,0 +1,37 @@
+[package]
+name = "unuit-ui"
+version = "2.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/usagi/un-uit"
+description = "Reusable text fields, declarative forms, tables, routing, and workspace widgets for UNUIT"
+
+[features]
+default = []
+forms = ["dep:unuit", "unuit-line/wrap"]
+data = ["forms"]
+secret = ["forms", "dep:zeroize"]
+clipboard = ["dep:arboard"]
+i18n = []
+i18n-toml = ["i18n", "dep:toml"]
+routing = ["forms", "dep:winit"]
+workspace = ["routing"]
+canvas = ["forms", "dep:unuit-canvas"]
+system-fonts = ["canvas", "unuit-canvas/system-fonts"]
+expressive = ["canvas", "unuit-canvas/expressive"]
+color-emoji = ["canvas", "unuit-canvas/color-emoji"]
+shaping = ["canvas", "unuit-canvas/shaping"]
+repeat = ["forms"]
+live = ["data", "repeat", "dep:unuit-workbench", "unuit-workbench/data", "unuit-workbench/live", "unuit-workbench/repeat"]
+
+[dependencies]
+unuit-line = { version = "2.0.0", path = "../unuit-line", features = ["edit"] }
+unuit = { version = "2.0.0", path = "../..", optional = true, default-features = false, features = ["layout"] }
+unuit-canvas = { version = "2.0.0", path = "../unuit-canvas", optional = true, default-features = false }
+unuit-workbench = { version = "2.0.0", path = "../unuit-workbench", optional = true, default-features = false }
+winit = { version = "0.30.13", optional = true, default-features = false, features = ["x11", "rwh_06"] }
+arboard = { version = "3.7", optional = true, default-features = false }
+zeroize = { version = "1.8.2", optional = true }
+toml = { version = "1.2", optional = true, default-features = false, features = ["parse", "serde", "std"] }
+
+[lints]

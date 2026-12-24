@@ -1,15 +1,13 @@
-//! Software renderer for `unuit-flow` built on `unuit-field`'s `Canvas` primitives.
+//! Software renderer for `unuit-flow` built on `unuit-canvas`'s `Canvas` primitives.
 
 use crate::controller::{FlowController, WireRouting, node_header_buttons};
 use crate::model::{
-	EdgeStyle, FlowNode, FlowScene, NODE_PORT_ROW_H, NodeButtonKind, NodeKind, PortKind, PortSide,
-	estimate_node_size, node_ports_top_offset, port_world_pos,
+	EdgeStyle, FlowNode, FlowScene, NODE_PORT_ROW_H, NodeButtonKind, NodeKind, PortKind, PortSide, estimate_node_size,
+	node_ports_top_offset, port_world_pos,
 };
 use std::collections::{HashMap, HashSet};
 use unuit::{Bounds, area};
-use unuit_field::Mode;
-use unuit_field::software::{Canvas, Fonts, mix_rgb};
-use unuit_field::standard::{Prepared, Surface};
+use unuit_canvas::{Canvas, Fonts, Mode, Prepared, Surface, mix_rgb};
 
 /// Resolved theme tokens for the Flowgraph canvas.
 #[derive(Clone, Copy, Debug)]
@@ -197,7 +195,13 @@ pub fn render_flow(
 				let r = (10.0 * vp.zoom).clamp(3.0, 12.0);
 				let draw_hdr_h = hdr_h.min(sb.h);
 				c.rect_alpha(sb, r, col, if selected { 0.13 } else { 0.07 }, 0.0);
-				c.rect_alpha(area(sb.x, sb.y, sb.w, draw_hdr_h), r.min(draw_hdr_h * 0.45), col, if pal.is_dark { 0.28 } else { 0.22 }, 0.0);
+				c.rect_alpha(
+					area(sb.x, sb.y, sb.w, draw_hdr_h),
+					r.min(draw_hdr_h * 0.45),
+					col,
+					if pal.is_dark { 0.28 } else { 0.22 },
+					0.0,
+				);
 				c.line(sb.x + 1.0, sb.y + draw_hdr_h, sb.right() - 1.0, sb.y + draw_hdr_h, 0.9, col, 0.45);
 				c.rect_alpha(sb, r, col, if selected { 0.95 } else { 0.56 }, if selected { 2.0 } else { 1.2 });
 			}
@@ -235,7 +239,12 @@ pub fn render_flow(
 				let col = g.color.unwrap_or(pal.accent);
 				let label = format!("{}  ({})", g.label, g.node_ids.len());
 				let fsize = (12.0 * vp.zoom).clamp(8.5, 13.5);
-				let lbl_b = area(sb.x + 8.0 * vp.zoom.max(0.5), sb.y + (hdr_h - fsize * 1.15) * 0.42, (sb.w - 16.0 * vp.zoom.max(0.5)).max(10.0), hdr_h);
+				let lbl_b = area(
+					sb.x + 8.0 * vp.zoom.max(0.5),
+					sb.y + (hdr_h - fsize * 1.15) * 0.42,
+					(sb.w - 16.0 * vp.zoom.max(0.5)).max(10.0),
+					hdr_h,
+				);
 				if let Ok(run) = c.prepare(&label, fsize, lbl_b.h, Mode::End(lbl_b.w)) {
 					c.text(lbl_b, &run, mix_rgb(col, pal.text, if pal.is_dark { 0.45 } else { 0.55 }), 0.0);
 				}
@@ -248,10 +257,9 @@ pub fn render_flow(
 		let mut c = Canvas::new(pixels, stride, scale, regular).expect("valid buffer");
 		let _ = c.clipped(rect, |c| {
 			for edge in &scene.edges {
-				let (Some(&(from_node, from_pos, _)), Some(&(to_node, to_pos, _))) = (
-					node_map.get(edge.from_node.as_str()),
-					node_map.get(edge.to_node.as_str()),
-				) else {
+				let (Some(&(from_node, from_pos, _)), Some(&(to_node, to_pos, _))) =
+					(node_map.get(edge.from_node.as_str()), node_map.get(edge.to_node.as_str()))
+				else {
 					continue;
 				};
 				let mut fn_tmp = from_node.clone();
@@ -268,7 +276,11 @@ pub fn render_flow(
 				let p3 = vp.world_to_screen(rect, p3w);
 				let dx = ((p3[0] - p0[0]).abs() * 0.5).max(48.0 * vp.zoom);
 				let backward = p3[0] < p0[0] + 16.0;
-				let loop_dy = if backward { 54.0 * vp.zoom * if p3[1] >= p0[1] { 1.0 } else { -1.0 } } else { 0.0 };
+				let loop_dy = if backward {
+					54.0 * vp.zoom * if p3[1] >= p0[1] { 1.0 } else { -1.0 }
+				} else {
+					0.0
+				};
 				let p1 = [p0[0] + dx, p0[1] + loop_dy];
 				let p2 = [p3[0] - dx, p3[1] - loop_dy];
 
@@ -285,11 +297,7 @@ pub fn render_flow(
 				let touched = focus_nodes.contains(edge.from_node.as_str()) || focus_nodes.contains(edge.to_node.as_str());
 				let pulse_strength = from_node.live_pulse.max(if edge.style == EdgeStyle::Live { 1.0 } else { 0.0 });
 				let is_pulsing = pulse_strength > 0.02;
-				let src_port_col = from_node
-					.outputs
-					.iter()
-					.find(|p| p.name == edge.from_port)
-					.and_then(|p| p.color);
+				let src_port_col = from_node.outputs.iter().find(|p| p.name == edge.from_port).and_then(|p| p.color);
 				let (color, width, dashed) = match edge.style {
 					EdgeStyle::Live => (pal.live_color, 3.2, false),
 					EdgeStyle::Exec => (pal.exec_color, 2.6, false),
@@ -311,7 +319,11 @@ pub fn render_flow(
 				let use_ortho = ctrl.wire_routing == WireRouting::Orthogonal;
 
 				if is_pulsing || (emphasize && matches!(edge.style, EdgeStyle::Exec | EdgeStyle::Live)) {
-					let glow_col = if is_pulsing && edge.style == EdgeStyle::Live { pal.live_color } else { color };
+					let glow_col = if is_pulsing && edge.style == EdgeStyle::Live {
+						pal.live_color
+					} else {
+						color
+					};
 					let glow_alpha = if is_pulsing { 0.28 * pulse_strength.clamp(0.35, 1.0) } else { 0.22 };
 					if use_ortho {
 						draw_orthogonal_wire(c, p0, p3, vp.zoom, stroke_w + 4.0, glow_col, glow_alpha, false);
@@ -351,32 +363,42 @@ pub fn render_flow(
 			{
 				let mut tmp = src.clone();
 				tmp.pos = src_pos;
-					if let Some(start_w) = port_world_pos(&tmp, wire.from_side, &wire.from_port) {
-						let end_w = wire
-							.hovered_target
-							.as_ref()
-							.and_then(|(tn, tp, _)| {
-								let &(tnode, tpos, _) = node_map.get(tn.as_str())?;
-								let mut tt = tnode.clone();
-								tt.pos = tpos;
-								port_world_pos(&tt, opposite(wire.from_side), tp)
-							})
-							.unwrap_or(wire.cursor_world);
-						let p0 = vp.world_to_screen(rect, start_w);
-						let p3 = vp.world_to_screen(rect, end_w);
-						let sign = match wire.from_side {
-							PortSide::Output => 1.0,
-							PortSide::Input => -1.0,
-						};
-						let dx = ((p3[0] - p0[0]).abs() * 0.5).max(36.0 * vp.zoom);
-						let col = match wire.hovered_target {
-							Some((_, _, true)) => pal.live_color,
-							Some((_, _, false)) => pal.error_color,
-							None => pal.accent_bright,
-						};
-						draw_cubic_bezier(c, p0, [p0[0] + sign * dx, p0[1]], [p3[0] - sign * dx, p3[1]], p3, 20, 2.4, col, 0.95);
-					}
+				if let Some(start_w) = port_world_pos(&tmp, wire.from_side, &wire.from_port) {
+					let end_w = wire
+						.hovered_target
+						.as_ref()
+						.and_then(|(tn, tp, _)| {
+							let &(tnode, tpos, _) = node_map.get(tn.as_str())?;
+							let mut tt = tnode.clone();
+							tt.pos = tpos;
+							port_world_pos(&tt, opposite(wire.from_side), tp)
+						})
+						.unwrap_or(wire.cursor_world);
+					let p0 = vp.world_to_screen(rect, start_w);
+					let p3 = vp.world_to_screen(rect, end_w);
+					let sign = match wire.from_side {
+						PortSide::Output => 1.0,
+						PortSide::Input => -1.0,
+					};
+					let dx = ((p3[0] - p0[0]).abs() * 0.5).max(36.0 * vp.zoom);
+					let col = match wire.hovered_target {
+						Some((_, _, true)) => pal.live_color,
+						Some((_, _, false)) => pal.error_color,
+						None => pal.accent_bright,
+					};
+					draw_cubic_bezier(
+						c,
+						p0,
+						[p0[0] + sign * dx, p0[1]],
+						[p3[0] - sign * dx, p3[1]],
+						p3,
+						20,
+						2.4,
+						col,
+						0.95,
+					);
 				}
+			}
 		});
 	}
 
@@ -488,7 +510,10 @@ pub fn render_flow(
 						PortKind::Data => pal.data_color,
 					});
 					let is_connected = connected_ports.contains(&(node.id.clone(), p.name.clone(), p.side));
-					let is_hot = ctrl.hovered_port.as_ref().is_some_and(|(nid, pn, ps)| nid == &node.id && pn == &p.name && *ps == p.side);
+					let is_hot = ctrl
+						.hovered_port
+						.as_ref()
+						.is_some_and(|(nid, pn, ps)| nid == &node.id && pn == &p.name && *ps == p.side);
 					let hr = if is_hot { pr * 1.32 } else { pr };
 					if p.kind == PortKind::Exec {
 						draw_exec_pin(c, sp[0], sp[1], hr, pc, pal.card_bg, is_connected, alpha);
@@ -500,8 +525,24 @@ pub fn render_flow(
 							c.circle(sp[0], sp[1], hr, pc, alpha, (1.45 * vp.zoom).clamp(0.9, 1.8));
 						}
 						if vp.zoom >= 0.48 {
-							c.line(sp[0] + hr * 0.72, sp[1] - hr * 0.42, sp[0] + hr * 1.35, sp[1], (1.1 * vp.zoom).clamp(0.8, 1.4), pc, alpha);
-							c.line(sp[0] + hr * 0.72, sp[1] + hr * 0.42, sp[0] + hr * 1.35, sp[1], (1.1 * vp.zoom).clamp(0.8, 1.4), pc, alpha);
+							c.line(
+								sp[0] + hr * 0.72,
+								sp[1] - hr * 0.42,
+								sp[0] + hr * 1.35,
+								sp[1],
+								(1.1 * vp.zoom).clamp(0.8, 1.4),
+								pc,
+								alpha,
+							);
+							c.line(
+								sp[0] + hr * 0.72,
+								sp[1] + hr * 0.42,
+								sp[0] + hr * 1.35,
+								sp[1],
+								(1.1 * vp.zoom).clamp(0.8, 1.4),
+								pc,
+								alpha,
+							);
 						}
 					}
 				}
@@ -560,7 +601,12 @@ pub fn render_flow(
 				}
 				let sub = format!("#{} · {}", node.id, node.subtitle);
 				let sub_y = sb.y + (22.0 * vp.zoom).max(11.0);
-				let sub_b = area(sb.x + 8.0 * vp.zoom.max(0.4), sub_y, (sb.w - 16.0 * vp.zoom.max(0.4)).max(12.0), (15.0 * vp.zoom).max(9.0));
+				let sub_b = area(
+					sb.x + 8.0 * vp.zoom.max(0.4),
+					sub_y,
+					(sb.w - 16.0 * vp.zoom.max(0.4)).max(12.0),
+					(15.0 * vp.zoom).max(9.0),
+				);
 				if sub_b.bottom() <= sb.bottom() + 1.0
 					&& let Ok(run) = c.prepare(&sub, sub_sz, sub_b.h, Mode::End(sub_b.w))
 				{
@@ -581,7 +627,11 @@ pub fn render_flow(
 						let cb = area(cx, cy, cw.min((max_r - cx).max(14.0)), ch);
 						if let Ok(run) = c.prepare(label, chip_fs, cb.h, Mode::End(cb.w)) {
 							let tw = run.plan().lines().next().map_or(0.0, |l| l.width());
-							let fg = if pal.is_dark { mix_rgb(*col, 0xffffff, 0.24) } else { mix_rgb(*col, 0x0f172a, 0.48) };
+							let fg = if pal.is_dark {
+								mix_rgb(*col, 0xffffff, 0.24)
+							} else {
+								mix_rgb(*col, 0x0f172a, 0.48)
+							};
 							c.text(area(cb.x + (cb.w - tw) * 0.5, cb.y, cb.w, cb.h), &run, fg, 0.0);
 						}
 						cx += cw + 4.0 * vp.zoom;
@@ -595,15 +645,35 @@ pub fn render_flow(
 				{
 					let top_off = node_ports_top_offset(node) * vp.zoom;
 					let row_h = (NODE_PORT_ROW_H * vp.zoom).max(12.0);
-					let reserved_out = if vp.zoom >= 0.36 && !node.outputs.is_empty() { 48.0 * vp.zoom } else { 10.0 * vp.zoom };
-					let pb = area(sb.x + 8.0 * vp.zoom.max(0.4), sb.y + top_off + 1.0, (sb.w - 14.0 * vp.zoom.max(0.4) - reserved_out).max(20.0), (row_h - 2.0).max(10.0));
+					let reserved_out = if vp.zoom >= 0.36 && !node.outputs.is_empty() {
+						48.0 * vp.zoom
+					} else {
+						10.0 * vp.zoom
+					};
+					let pb = area(
+						sb.x + 8.0 * vp.zoom.max(0.4),
+						sb.y + top_off + 1.0,
+						(sb.w - 14.0 * vp.zoom.max(0.4) - reserved_out).max(20.0),
+						(row_h - 2.0).max(10.0),
+					);
 					if pb.bottom() <= sb.bottom() + 1.0 {
-						c.rect_alpha(pb, 4.0 * vp.zoom.max(0.5), mix_rgb(pal.canvas_bg, pal.accent, if pal.is_dark { 0.14 } else { 0.10 }), 0.92, 0.0);
+						c.rect_alpha(
+							pb,
+							4.0 * vp.zoom.max(0.5),
+							mix_rgb(pal.canvas_bg, pal.accent, if pal.is_dark { 0.14 } else { 0.10 }),
+							0.92,
+							0.0,
+						);
 						c.rect_alpha(pb, 4.0 * vp.zoom.max(0.5), pal.accent, 0.35, 0.7);
 						let pv_fs = (9.4 * vp.zoom).clamp(7.0, 10.8);
 						let tb = area(pb.x + 5.0 * vp.zoom.max(0.5), pb.y, (pb.w - 10.0 * vp.zoom.max(0.5)).max(8.0), pb.h);
 						if let Ok(run) = c.prepare(preview, pv_fs, tb.h, Mode::End(tb.w)) {
-							c.text(tb, &run, mix_rgb(pal.accent_bright, pal.text, if pal.is_dark { 0.25 } else { 0.15 }), 0.0);
+							c.text(
+								tb,
+								&run,
+								mix_rgb(pal.accent_bright, pal.text, if pal.is_dark { 0.25 } else { 0.15 }),
+								0.0,
+							);
 						}
 					}
 				}
@@ -661,11 +731,32 @@ pub fn render_flow(
 				let is_route_on = label == "Route" && ctrl.wire_routing == WireRouting::Orthogonal;
 				let is_map_on = label == "Map" && ctrl.minimap_visible;
 				let active = is_snap_on || is_route_on || is_map_on;
-				c.rect_alpha(b, 7.0, if active { mix_rgb(pal.card_bg, pal.accent, 0.24) } else { pal.card_bg }, 0.94, 0.0);
-				c.rect_alpha(b, 7.0, if active { pal.accent } else { pal.card_border }, if active { 0.95 } else { 0.78 }, 1.0);
+				c.rect_alpha(
+					b,
+					7.0,
+					if active {
+						mix_rgb(pal.card_bg, pal.accent, 0.24)
+					} else {
+						pal.card_bg
+					},
+					0.94,
+					0.0,
+				);
+				c.rect_alpha(
+					b,
+					7.0,
+					if active { pal.accent } else { pal.card_border },
+					if active { 0.95 } else { 0.78 },
+					1.0,
+				);
 				if let Ok(run) = c.prepare(label, 10.5, b.h, Mode::End(b.w)) {
 					let tw = run.plan().lines().next().map_or(0.0, |l| l.width());
-					c.text(area(b.x + (b.w - tw) * 0.5, b.y, b.w, b.h), &run, if active { pal.accent_bright } else { pal.text }, 0.0);
+					c.text(
+						area(b.x + (b.w - tw) * 0.5, b.y, b.w, b.h),
+						&run,
+						if active { pal.accent_bright } else { pal.text },
+						0.0,
+					);
 				}
 			}
 			// Zoom percentage badge right next to 7-button HUD strip
@@ -731,7 +822,12 @@ pub fn render_flow(
 						c.rect_alpha(tb, 6.0, pal.card_bg, 0.96, 0.0);
 						c.rect_alpha(tb, 6.0, pcol, 0.92, 1.1);
 						if let Ok(run) = c.prepare(&msg, 10.2, tb.h, Mode::End(tb.w - 12.0)) {
-							c.text(area(tb.x + 7.0, tb.y, tb.w - 14.0, tb.h), &run, mix_rgb(pcol, pal.text, if pal.is_dark { 0.45 } else { 0.55 }), 0.0);
+							c.text(
+								area(tb.x + 7.0, tb.y, tb.w - 14.0, tb.h),
+								&run,
+								mix_rgb(pcol, pal.text, if pal.is_dark { 0.45 } else { 0.55 }),
+								0.0,
+							);
 						}
 					}
 				}
@@ -746,8 +842,17 @@ pub fn render_flow(
 				for n in &scene.nodes {
 					let p = eff_pos.get(&n.id).copied().unwrap_or(n.pos);
 					let sz = estimate_node_size(n);
-					let nb = area(ox + (p[0] - content.x) * sc, oy + (p[1] - content.y) * sc, (sz[0] * sc).max(2.0), (sz[1] * sc).max(2.0));
-					let col = if ctrl.is_node_selected(&n.id) { pal.accent_bright } else { pal.accent };
+					let nb = area(
+						ox + (p[0] - content.x) * sc,
+						oy + (p[1] - content.y) * sc,
+						(sz[0] * sc).max(2.0),
+						(sz[1] * sc).max(2.0),
+					);
+					let col = if ctrl.is_node_selected(&n.id) {
+						pal.accent_bright
+					} else {
+						pal.accent
+					};
 					c.rect_alpha(nb, 1.0, col, if ctrl.is_node_selected(&n.id) { 0.95 } else { 0.65 }, 0.0);
 				}
 				// Viewport frame
@@ -825,7 +930,14 @@ fn orthogonal_points(p0: [f32; 2], p3: [f32; 2], zoom: f32) -> Vec<[f32; 2]> {
 	} else {
 		let pad = 28.0 * zoom.max(0.5);
 		let my = (p0[1] + p3[1]) * 0.5 + if p3[1] >= p0[1] { 36.0 } else { -36.0 } * zoom.max(0.5);
-		vec![p0, [p0[0] + pad, p0[1]], [p0[0] + pad, my], [p3[0] - pad, my], [p3[0] - pad, p3[1]], p3]
+		vec![
+			p0,
+			[p0[0] + pad, p0[1]],
+			[p0[0] + pad, my],
+			[p3[0] - pad, my],
+			[p3[0] - pad, p3[1]],
+			p3,
+		]
 	}
 }
 
@@ -845,7 +957,10 @@ fn orthogonal_pt(p0: [f32; 2], p3: [f32; 2], zoom: f32, t: f32) -> [f32; 2] {
 	for (i, &len) in lens.iter().enumerate() {
 		if target <= len || i == lens.len() - 1 {
 			let u = if len > 1e-4 { (target / len).clamp(0.0, 1.0) } else { 0.0 };
-			return [pts[i][0] + (pts[i + 1][0] - pts[i][0]) * u, pts[i][1] + (pts[i + 1][1] - pts[i][1]) * u];
+			return [
+				pts[i][0] + (pts[i + 1][0] - pts[i][0]) * u,
+				pts[i][1] + (pts[i + 1][1] - pts[i][1]) * u,
+			];
 		}
 		target -= len;
 	}

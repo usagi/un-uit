@@ -1,0 +1,694 @@
+//! Single-window, event-driven CPU host. Run on the main thread once.
+//! Applications with an event loop should embed routing::Router instead.
+use softbuffer::Context;
+use std::{
+	rc::Rc,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+};
+#[cfg(feature = "desktop")]
+use unuit::Bounds;
+use unuit::area;
+use unuit_ui::{
+	Failure, Form, Outcome, PanelStyle, SystemClipboard,
+	dialog::DialogHost,
+	software::{Canvas, Fonts, Run},
+};
+#[cfg(feature = "desktop")]
+use unuit_ui::{Mode, standard::Surface};
+use winit::{
+	application::ApplicationHandler,
+	dpi::LogicalSize,
+	event::{KeyEvent, WindowEvent},
+	event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+	keyboard::ModifiersState,
+	window::{Window, WindowAttributes, WindowId},
+};
+#[cfg(feature = "desktop")]
+pub mod shell;
+#[cfg(feature = "desktop")]
+type PaintSide<'a, K> = dyn Fn(&Form<K>, Bounds, &mut Canvas<'_>) -> Result<()> + 'a;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Snapshot of the last non-minimized window geometry.
+/// Position uses `Window::outer_position` (physical pixels) to avoid title-bar drift;
+/// size uses `Window::inner_size` (physical pixels).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowPlacement {
+	pub outer_position: Option<(i32, i32)>,
+	pub inner_size: (u32, u32),
+	pub scale_factor: f64,
+}
+type PlacementHook = Box<dyn FnMut(WindowPlacement)>;
+
+#[derive(Default)]
+struct PlacementTracker {
+	last: Option<WindowPlacement>,
+	emitted: bool,
+}
+impl PlacementTracker {
+	fn reset_emission(&mut self) {
+		self.emitted = false;
+	}
+	fn record(&mut self, minimized: Option<bool>, outer_position: Option<(i32, i32)>, inner_size: (u32, u32), scale_factor: f64) {
+		if minimized == Some(true) || inner_size.0 == 0 || inner_size.1 == 0 || !scale_factor.is_finite() || scale_factor <= 0. {
+			return;
+		}
+		self.last = Some(WindowPlacement {
+			outer_position,
+			inner_size,
+			scale_factor,
+		});
+	}
+	fn record_window(&mut self, window: &Window) {
+		let size = window.inner_size();
+		self.record(
+			window.is_minimized(),
+			window.outer_position().ok().map(|p| (p.x, p.y)),
+			(size.width, size.height),
+			window.scale_factor(),
+		);
+	}
+	fn emit_once(&mut self, hook: &mut Option<PlacementHook>) -> Option<WindowPlacement> {
+		let placement = self.last;
+		if !self.emitted
+			&& let Some(p) = placement
+		{
+			self.emitted = true;
+			if let Some(callback) = hook.as_mut() {
+				callback(p);
+			}
+		}
+		placement
+	}
+}
+
+pub struct Options<K> {
+	pub attributes: WindowAttributes,
+	/// Minimum content width, in logical pixels. Height follows the declarations.
+	pub width: u32,
+	pub margin: u32,
+	pub background: u32,
+	/// Optional observation hook after present. Receives the cumulative frame count.
+	pub presented: Option<fn(u64)>,
+	pub style: PanelStyle<K>,
+	placement_exit: Option<PlacementHook>,
+}
+impl<K> Options<K> {
+	pub fn new(title: &str, width: u32) -> Self {
+		Self {
+			attributes: Window::default_attributes().with_title(title),
+			width,
+			margin: 20,
+			background: 0xf2f5fa,
+			presented: None,
+			style: PanelStyle::default(),
+			placement_exit: None,
+		}
+	}
+	/// Register a callback invoked once on window exit or suspension with the last
+	/// non-minimized window placement. Does not fire during interactive moves or resizes.
+	pub fn on_placement_exit(mut self, hook: impl FnMut(WindowPlacement) + 'static) -> Self {
+		self.placement_exit = Some(Box::new(hook));
+		self
+	}
+}
+/// Publish changes in host-owned storage before notifying. Notifications coalesce.
+#[derive(Clone)]
+pub struct Wake {
+	proxy: EventLoopProxy<()>,
+	pending: Arc<AtomicBool>,
+	front: Arc<AtomicBool>,
+}
+impl Wake {
+	#[cfg(feature = "desktop")]
+	pub(crate) fn new(proxy: EventLoopProxy<()>) -> Self {
+		Self {
+			proxy,
+			pending: Arc::new(AtomicBool::new(false)),
+			front: Arc::new(AtomicBool::new(false)),
+		}
+	}
+	pub fn wake(&self) -> bool {
+		if self.pending.swap(true, Ordering::AcqRel) {
+			return true;
+		}
+		if self.proxy.send_event(()).is_ok() {
+			true
+		} else {
+			self.pending.store(false, Ordering::Release);
+			false
+		}
+	}
+	/// Request that the existing window be unminimized, shown, focused, and refreshed.
+	/// Designed for single-instance hosts restoring an already-open window on re-launch.
+	pub fn bring_to_front(&self) -> bool {
+		self.front.store(true, Ordering::Release);
+		self.wake()
+	}
+	#[cfg(feature = "desktop")]
+	pub(crate) fn take_front(&self) -> bool {
+		self.front.swap(false, Ordering::AcqRel)
+	}
+}
+pub enum Event<'a, K> {
+	Ready(Wake),
+	Refresh,
+	Input(Outcome<K>),
+	Shortcut(&'a KeyEvent, ModifiersState),
+	Rejected(Failure<arboard::Error>),
+	CloseRequested,
+}
+/// Keep leaves the window open, including after a close request.
+/// Use Redraw after changing the form outside a normal input event.
+pub enum Response<R> {
+	Keep,
+	Redraw,
+	Exit(R),
+}
+pub struct Finished<R> {
+	pub value: Option<R>,
+	pub frames: u64,
+	pub placement: Option<WindowPlacement>,
+}
+pub type Host<K> = DialogHost<K, Arc<Run>>;
+/// Launch with system fonts (`system-fonts` feature).
+/// Use [run] for your own fonts or [unuit_ui::routing::Router] in an existing loop.
+///
+/// ```no_run
+/// use unuit_shell::{self as native, Event, Options, Response};
+/// use unuit_ui::{Action, Form, Input, Outcome};
+/// fn main() -> native::Result<()> {
+///     let mut form = Form::build([
+///         Input::new("name", "表示名").required("必須です").build(),
+///         Action::new("apply", "適用").primary().build(),
+///     ])?;
+///     let result = native::run_system(Options::new("Profile", 360), &mut form, |f, event| match event {
+///         Event::CloseRequested => Response::Exit(false),
+///         Event::Input(Outcome::Activate("apply") | Outcome::Submit("name")) if f.check() => Response::Exit(true),
+///         _ => Response::Keep,
+///     })?;
+///     if result.value == Some(true) {
+///         println!("{}", form.field("name").unwrap().value());
+///     }
+///     Ok(())
+/// }
+/// ```
+#[cfg(feature = "system-fonts")]
+pub fn run_system<K: Copy + Eq, R>(
+	options: Options<K>,
+	form: &mut Form<K>,
+	hook: impl FnMut(&mut Form<K>, Event<'_, K>) -> Response<R>,
+) -> Result<Finished<R>> {
+	run(options, form, &mut Fonts::system()?, hook)
+}
+/// Run a single window on the main thread with caller-configured fonts.
+pub fn run<K: Copy + Eq, R>(
+	options: Options<K>,
+	form: &mut Form<K>,
+	fonts: &mut Fonts,
+	mut hook: impl FnMut(&mut Form<K>, Event<'_, K>) -> Response<R>,
+) -> Result<Finished<R>> {
+	run_dialogs(options, form, fonts, |root, _, event| hook(root, event))
+}
+/// The hook receives the root model even while a dialog owns input.
+/// Inspect host.top() before handling actions or close requests. Unhandled
+/// keys are delivered only to the modal handler, never to the root.
+pub fn run_dialogs<K: Copy + Eq, R>(
+	mut options: Options<K>,
+	form: &mut Form<K>,
+	fonts: &mut Fonts,
+	mut hook: impl FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Response<R>,
+) -> Result<Finished<R>> {
+	let placement_exit = options.placement_exit.take();
+	let mut router = Host::default();
+	router.router.style = options.style;
+	let events = EventLoop::new()?;
+	events.set_control_flow(ControlFlow::Wait);
+	let pending = Arc::new(AtomicBool::new(false));
+	let front = Arc::new(AtomicBool::new(false));
+	if let Response::Exit(value) = hook(
+		form,
+		&mut router,
+		Event::Ready(Wake {
+			proxy: events.create_proxy(),
+			pending: pending.clone(),
+			front: front.clone(),
+		}),
+	) {
+		while router.close(form).is_some() {}
+		return Ok(Finished {
+			value: Some(value),
+			frames: 0,
+			placement: None,
+		});
+	}
+
+	let mut app = App {
+		router: &mut router,
+		options: &options,
+		#[cfg(feature = "desktop")]
+		side: None,
+		#[cfg(feature = "desktop")]
+		mount: None,
+		form,
+		fonts,
+		hook,
+		output: None,
+		clip: &mut SystemClipboard::default(),
+		pending,
+		front,
+		dirty: true,
+		occluded: false,
+		error: None,
+		placement: PlacementTracker::default(),
+		placement_exit,
+		finished: Finished {
+			value: None,
+			frames: 0,
+			placement: None,
+		},
+	};
+	let result = events.run_app(&mut app);
+	app.finish_placement();
+	while app.router.close(app.form).is_some() {}
+	result?;
+	if let Some(error) = app.error {
+		return Err(error);
+	}
+	Ok(app.finished)
+}
+
+struct Output {
+	window: Rc<Window>,
+	surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+}
+struct App<'a, K, R, F> {
+	options: &'a Options<K>,
+	#[cfg(feature = "desktop")]
+	mount: Option<shell::layers::Mount<'a, K>>,
+	#[cfg(feature = "desktop")]
+	side: Option<(f32, f32, &'a PaintSide<'a, K>)>,
+	form: &'a mut Form<K>,
+	fonts: &'a mut Fonts,
+	hook: F,
+	router: &'a mut Host<K>,
+	clip: &'a mut SystemClipboard,
+	output: Option<Output>,
+	pending: Arc<AtomicBool>,
+	front: Arc<AtomicBool>,
+	dirty: bool,
+	occluded: bool,
+	error: Option<Box<dyn std::error::Error>>,
+	placement: PlacementTracker,
+	placement_exit: Option<PlacementHook>,
+	finished: Finished<R>,
+}
+impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Response<R>> App<'_, K, R, F> {
+	fn pane_height(&self) -> f32 {
+		#[cfg(feature = "desktop")]
+		if let Some(m) = &self.mount {
+			return m.height;
+		}
+		#[cfg(feature = "desktop")]
+		if let Some((_, h, _)) = self.side {
+			return h;
+		}
+		0.
+	}
+	fn extra(&self) -> f32 {
+		#[cfg(feature = "desktop")]
+		if let Some((width, _, _)) = self.side {
+			return width + self.options.margin as f32;
+		}
+		0.
+	}
+	fn open(&mut self, events: &ActiveEventLoop) -> Result<()> {
+		let width = self.options.width as f32;
+		let h = self
+			.router
+			.measure_height(self.form, width, &mut self.fonts.measure())
+			.map_err(|e| format!("Form size: {e:?}"))?;
+		let pad = 2. * self.options.margin as f32;
+		let initial = LogicalSize::new(width + self.extra() + pad + 1., h.max(self.pane_height()).ceil() + pad + 1.);
+		let min = LogicalSize::new(initial.width, self.pane_height().ceil() + pad + 1.);
+		let mut attr = self.options.attributes.clone().with_min_inner_size(min);
+		if attr.inner_size.is_none() {
+			attr = attr.with_inner_size(initial)
+		}
+		let window = Rc::new(events.create_window(attr)?);
+		let context = Context::new(window.clone())?;
+		let surface = softbuffer::Surface::new(&context, window.clone())?;
+		self.router.active_mut(self.form).set_active(window.has_focus());
+		self.occluded = false;
+		self.dirty = true;
+		self.placement.reset_emission();
+		self.placement.record_window(&window);
+		window.request_redraw();
+		self.output = Some(Output { window, surface });
+		Ok(())
+	}
+	fn finish_placement(&mut self) {
+		if let Some(out) = &self.output {
+			self.placement.record_window(&out.window);
+		}
+		self.finished.placement = self.placement.emit_once(&mut self.placement_exit);
+	}
+	fn update(&mut self, events: &ActiveEventLoop, message: Event<'_, K>, redraw: bool) {
+		let refresh = matches!(message, Event::Refresh);
+		let previous = self.router.revision();
+		let result = (self.hook)(self.form, self.router, message);
+		let redraw = redraw || previous != self.router.revision();
+		if refresh && matches!(result, Response::Redraw) {
+			self.router.router.invalidate();
+		}
+		match result {
+			Response::Exit(value) => {
+				self.finished.value = Some(value);
+				self.finish_placement();
+				events.exit();
+			}
+			_ => self.request(redraw || matches!(result, Response::Redraw)),
+		}
+	}
+	fn request(&mut self, redraw: bool) {
+		if let Some(out) = &self.output {
+			self.router.sync_ime(self.form, &out.window);
+			if redraw {
+				#[cfg(feature = "desktop")]
+				if let Some(m) = &mut self.mount {
+					m.state.cache.invalidate_form();
+				}
+				self.dirty = true;
+				if !self.occluded && out.window.is_minimized() != Some(true) {
+					out.window.request_redraw();
+				}
+			}
+		}
+	}
+	fn dispatch(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
+		use WindowEvent::*;
+		let extra = self.extra();
+		let pane_height = self.pane_height();
+		let Some(out) = self.output.as_mut() else { return Ok(()) };
+		let window = &out.window;
+		if matches!(event, CloseRequested) {
+			if self.router.dismiss_popup() {
+				self.request(true)
+			} else {
+				self.update(events, Event::CloseRequested, false);
+			}
+			return Ok(());
+		}
+		if matches!(event, Destroyed) {
+			self.finish_placement();
+			events.exit();
+			return Ok(());
+		}
+		if matches!(event, Moved(_) | Resized(_) | ScaleFactorChanged { .. }) {
+			self.placement.record_window(window);
+		}
+		if let Occluded(hidden) = event {
+			self.occluded = hidden;
+			self.router.router.invalidate();
+			self.request(true);
+			return Ok(());
+		}
+		let size = window.inner_size();
+		let z = window.scale_factor();
+		let margin = self.options.margin as f32;
+		let b = area(0., 0., size.width as f32 / z as f32 - extra, size.height as f32 / z as f32).inset(margin, margin);
+		#[cfg(feature = "desktop")]
+		let content = b;
+		#[cfg(feature = "desktop")]
+		let b = self
+			.mount
+			.as_ref()
+			.and_then(|m| m.state.layout.as_ref())
+			.map_or(b, |layout| layout.form);
+		let hidden = self.occluded || size.width == 0 || size.height == 0 || window.is_minimized() == Some(true);
+		if hidden && !matches!(event, Focused(_) | Resized(_) | ScaleFactorChanged { .. }) {
+			return Ok(());
+		}
+		// A refresh can add rows between input and presentation. Never use
+		// the previous targets while the host negotiates the larger minimum.
+		if self.dirty && !hidden && matches!(event, RedrawRequested | MouseInput { .. } | MouseWheel { .. } | CursorMoved { .. }) {
+			#[cfg(feature = "desktop")]
+			let composed = self.mount.is_some();
+			#[cfg(not(feature = "desktop"))]
+			let composed = false;
+			let required = self
+				.router
+				.measure_height(
+					self.form,
+					if composed { b.w } else { b.w.max(self.options.width as f32) },
+					&mut self.fonts.measure(),
+				)
+				.map_err(|e| format!("Form size: {e:?}"))?;
+			if composed && b.h < required {
+				return Err(format!("form needs {required} logical pixels in a {} high slot", b.h).into());
+			}
+			let required = if composed { pane_height } else { required.max(pane_height) };
+			#[cfg(feature = "desktop")]
+			let b = content;
+			if b.h < required || b.w < self.options.width as f32 {
+				self.router.router.invalidate();
+				let min = LogicalSize::new(
+					self.options.width as f32 + extra + margin * 2. + 1.,
+					required.ceil() + margin * 2. + 1.,
+				);
+
+				let _ = window.request_inner_size(LogicalSize::new(
+					min.width.max(size.width as f32 / z as f32),
+					min.height.max(size.height as f32 / z as f32),
+				));
+				return Ok(());
+			}
+		}
+		if matches!(event, RedrawRequested) {
+			out.surface.resize(size.width.try_into()?, size.height.try_into()?)?;
+			let mut buf = out.surface.buffer_mut()?;
+			#[cfg(feature = "desktop")]
+			let damage = if let Some(m) = &mut self.mount {
+				let layout = m.state.layout.as_ref().ok_or("missing scene layout")?;
+
+				let age = buf.age();
+				let mut c = Canvas::new(&mut buf, size.width as usize, z as f32, self.fonts).map_err(|e| format!("Canvas: {e:?}"))?;
+				let change = m
+					.state
+					.cache
+					.paint(&mut c, layout, self.options.background, age, &mut *m.draw, |b, c| {
+						self.router
+							.paint_with(self.form, b, c, |canvas| canvas.shade())
+							.map(|_| ())
+							.map_err(|e| format!("Form paint: {e:?}").into())
+					})?;
+
+				Some(change.rects)
+			} else {
+				None
+			};
+			#[cfg(not(feature = "desktop"))]
+			let damage: Option<Vec<softbuffer::Rect>> = None;
+			if damage.is_none() {
+				buf.fill(self.options.background);
+				let mut canvas = Canvas::new(&mut buf, size.width as usize, z as f32, self.fonts).map_err(|e| format!("Canvas: {e:?}"))?;
+				self.router
+					.paint_with(self.form, b, &mut canvas, |canvas| canvas.shade())
+					.map_err(|e| format!("Form paint: {e:?}"))?;
+				#[cfg(feature = "desktop")]
+				if let Some((width, _, paint)) = self.side {
+					let side = area(b.x + b.w + margin, b.y, width, b.h);
+					canvas
+						.clipped(side, |c| paint(self.form, side, c))
+						.map_err(|e| format!("view clip: {e:?}"))??;
+				}
+			}
+			self.router.sync_ime(self.form, window);
+			window.pre_present_notify();
+			// An X11 Expose and our own invalidation may coalesce into one
+			// RedrawRequested. Buffer age describes local memory, not the server's
+			// surviving pixels. Reuse the clipped CPU paint but present the full image.
+			#[cfg(target_os = "linux")]
+			let damage = {
+				use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+				match window.window_handle()?.as_raw() {
+					RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_) => None,
+					_ => damage,
+				}
+			};
+			if let Some(rects) = damage
+				&& !rects.is_empty()
+			{
+				buf.present_with_damage(&rects)?
+			} else {
+				buf.present()?
+			}
+			self.finished.frames += 1;
+			if let Some(observer) = self.options.presented {
+				observer(self.finished.frames)
+			}
+			self.dirty = false;
+			return Ok(());
+		}
+		if self.dirty && matches!(event, MouseInput { .. } | CursorMoved { .. } | MouseWheel { .. }) {
+			self.router
+				.paint(self.form, b, &mut self.fonts.measure())
+				.map_err(|e| format!("Form layout: {e:?}"))?;
+			self.dirty = false;
+		}
+		let result = self
+			.router
+			.event_with(self.form, &event, z, window.has_focus(), self.clip, |_| true);
+		match result {
+			Ok(d) => match d.outcome {
+				Outcome::Forward => {
+					if let KeyboardInput {
+						event,
+						is_synthetic: false,
+						..
+					} = &event
+						&& event.state.is_pressed()
+						&& !event.repeat
+					{
+						self.update(events, Event::Shortcut(event, self.router.router.modifiers()), d.redraw)
+					} else {
+						self.request(d.redraw)
+					}
+				}
+				Outcome::Consumed => self.request(d.redraw),
+				other => self.update(events, Event::Input(other), d.redraw),
+			},
+			Err(e) => {
+				if let Some(id) = self.router.active(self.form).active_focus() {
+					self.router.active_mut(self.form).report(id, &e);
+				}
+				self.update(events, Event::Rejected(e), true)
+			}
+		}
+		Ok(())
+	}
+}
+impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Response<R>> ApplicationHandler for App<'_, K, R, F> {
+	fn resumed(&mut self, events: &ActiveEventLoop) {
+		if self.output.is_none()
+			&& let Err(e) = self.open(events)
+		{
+			self.error = Some(e);
+			events.exit();
+		}
+	}
+	fn suspended(&mut self, _: &ActiveEventLoop) {
+		self.router.active_mut(self.form).set_active(false);
+		self.router.router.invalidate();
+		if let Some(o) = &self.output {
+			self.router.sync_ime(self.form, &o.window);
+		}
+		self.finish_placement();
+		self.output = None;
+	}
+	fn user_event(&mut self, events: &ActiveEventLoop, _: ()) {
+		self.pending.swap(false, Ordering::AcqRel);
+		let restored = if self.front.swap(false, Ordering::AcqRel)
+			&& let Some(out) = &self.output
+		{
+			out.window.set_minimized(false);
+			out.window.set_visible(true);
+			out.window.focus_window();
+			self.dirty = true;
+			true
+		} else {
+			false
+		};
+		self.update(events, Event::Refresh, restored)
+	}
+	#[cfg(feature = "data")]
+	fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+		if self.router.scroll_drag(self.form) {
+			self.request(true)
+		}
+		events.set_control_flow(
+			self.router
+				.router
+				.scroll_deadline()
+				.map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+		)
+	}
+	fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+		if !events.exiting()
+			&& self.output.as_ref().is_some_and(|o| o.window.id() == id)
+			&& let Err(e) = self.dispatch(events, event)
+		{
+			self.error = Some(e);
+			events.exit()
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::cell::RefCell;
+
+	#[test]
+	fn placement_tracker_preserves_last_valid_and_emits_once() {
+		let seen = Rc::new(RefCell::new(Vec::new()));
+		let seen_cb = seen.clone();
+		let mut hook: Option<PlacementHook> = Some(Box::new(move |p| seen_cb.borrow_mut().push(p)));
+		let mut tracker = PlacementTracker::default();
+
+		// Empty tracker never invokes callback.
+		assert_eq!(tracker.emit_once(&mut hook), None);
+		assert!(seen.borrow().is_empty());
+
+		// Normal updates record without invoking callback.
+		tracker.record(Some(false), Some((120, 80)), (640, 480), 1.5);
+		tracker.record(None, Some((200, 140)), (800, 600), 1.25);
+		assert!(seen.borrow().is_empty());
+
+		// Minimized, zero-sized, and invalid-scale snapshots are ignored.
+		tracker.record(Some(true), Some((-32000, -32000)), (160, 28), 1.25);
+		tracker.record(Some(false), Some((0, 0)), (0, 600), 1.25);
+		tracker.record(Some(false), Some((0, 0)), (800, 0), 1.25);
+		tracker.record(Some(false), Some((0, 0)), (800, 600), 0.0);
+		tracker.record(Some(false), Some((0, 0)), (800, 600), f64::NAN);
+
+		let expected = WindowPlacement {
+			outer_position: Some((200, 140)),
+			inner_size: (800, 600),
+			scale_factor: 1.25,
+		};
+		assert_eq!(tracker.emit_once(&mut hook), Some(expected));
+		assert_eq!(tracker.emit_once(&mut hook), Some(expected));
+		assert_eq!(seen.borrow().as_slice(), &[expected]);
+
+		// Re-opening after suspend resets emission and accepts None position (e.g. Wayland).
+		tracker.reset_emission();
+		tracker.record(Some(false), None, (1024, 768), 2.0);
+		let wayland = WindowPlacement {
+			outer_position: None,
+			inner_size: (1024, 768),
+			scale_factor: 2.0,
+		};
+		assert_eq!(tracker.emit_once(&mut hook), Some(wayland));
+		assert_eq!(seen.borrow().as_slice(), &[expected, wayland]);
+	}
+
+	#[test]
+	fn options_builder_attaches_placement_exit_hook() {
+		let options = Options::<u32>::new("Test", 360).on_placement_exit(|_| {});
+		assert!(options.placement_exit.is_some());
+	}
+
+	#[test]
+	fn front_flag_coalesces_until_consumed() {
+		let front = AtomicBool::new(false);
+		assert!(!front.swap(false, Ordering::AcqRel));
+		front.store(true, Ordering::Release);
+		front.store(true, Ordering::Release);
+		assert!(front.swap(false, Ordering::AcqRel));
+		assert!(!front.swap(false, Ordering::AcqRel));
+	}
+}

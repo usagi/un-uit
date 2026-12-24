@@ -1,6 +1,6 @@
 [package]
 name = "unuit-flow"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/usagi/un-uit"
@@ -10,8 +10,10 @@ readme = "README.md"
 [features]
 default = []
 layout = []
-software = ["dep:unuit-field"]
+software = ["dep:unuit-canvas"]
 
 [dependencies]
-unuit = { version = "1.0.0", path = "../..", default-features = false, features = ["layout"] }
-unuit-field = { version = "1.2.0", path = "../unuit-field", optional = true, default-features = false, features = ["software", "system-fonts"] }
+unuit = { version = "2.0.0", path = "../..", default-features = false, features = ["layout"] }
+unuit-canvas = { version = "2.0.0", path = "../unuit-canvas", optional = true, default-features = false, features = ["system-fonts"] }
+
+[lints]

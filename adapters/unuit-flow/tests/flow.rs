@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 use unuit::area;
-use unuit_field::software::Fonts;
+use unuit_canvas::Fonts;
 use unuit_flow::layout::{
-	LayoutEdge, LayoutGroup, LayoutNode, LayoutOptions, compute_group_bounds, find_open_position, layout_dag,
-	layout_with_groups, resolve_overlaps,
+	LayoutEdge, LayoutGroup, LayoutNode, LayoutOptions, compute_group_bounds, find_open_position, layout_dag, layout_with_groups,
+	resolve_overlaps,
 };
 use unuit_flow::software::{FlowPalette, render_flow};
 use unuit_flow::{
-	ConnectCheck, EdgeStyle, FlowCommand, FlowController, FlowEdge, FlowGroup, FlowNode, FlowPort, FlowScene,
-	PortKind, PortSide, Viewport, WireRouting, parse_hex_color, port_world_pos,
+	ConnectCheck, EdgeStyle, FlowCommand, FlowController, FlowEdge, FlowGroup, FlowNode, FlowPort, FlowScene, PortKind, PortSide, Viewport,
+	WireRouting, parse_hex_color, port_world_pos,
 };
 
 #[test]
@@ -27,14 +27,35 @@ fn viewport_zoom_at_keeps_anchor_fixed() {
 #[test]
 fn layout_dag_handles_cycles_and_prevents_overlap() {
 	let nodes = vec![
-		LayoutNode { id: "a".into(), width: 240.0, height: 100.0 },
-		LayoutNode { id: "b".into(), width: 240.0, height: 120.0 },
-		LayoutNode { id: "c".into(), width: 240.0, height: 90.0 },
+		LayoutNode {
+			id: "a".into(),
+			width: 240.0,
+			height: 100.0,
+		},
+		LayoutNode {
+			id: "b".into(),
+			width: 240.0,
+			height: 120.0,
+		},
+		LayoutNode {
+			id: "c".into(),
+			width: 240.0,
+			height: 90.0,
+		},
 	];
 	let edges = vec![
-		LayoutEdge { from: "a".into(), to: "b".into() },
-		LayoutEdge { from: "b".into(), to: "a".into() }, // cycle
-		LayoutEdge { from: "b".into(), to: "c".into() },
+		LayoutEdge {
+			from: "a".into(),
+			to: "b".into(),
+		},
+		LayoutEdge {
+			from: "b".into(),
+			to: "a".into(),
+		}, // cycle
+		LayoutEdge {
+			from: "b".into(),
+			to: "c".into(),
+		},
 	];
 	let pos = layout_dag(&nodes, &edges, LayoutOptions::default());
 	assert_eq!(pos.len(), 3);
@@ -47,11 +68,26 @@ fn layout_dag_handles_cycles_and_prevents_overlap() {
 #[test]
 fn layout_with_groups_and_open_position_work() {
 	let nodes = vec![
-		LayoutNode { id: "n1".into(), width: 240.0, height: 90.0 },
-		LayoutNode { id: "n2".into(), width: 240.0, height: 90.0 },
-		LayoutNode { id: "n3".into(), width: 240.0, height: 90.0 },
+		LayoutNode {
+			id: "n1".into(),
+			width: 240.0,
+			height: 90.0,
+		},
+		LayoutNode {
+			id: "n2".into(),
+			width: 240.0,
+			height: 90.0,
+		},
+		LayoutNode {
+			id: "n3".into(),
+			width: 240.0,
+			height: 90.0,
+		},
 	];
-	let edges = vec![LayoutEdge { from: "n1".into(), to: "n2".into() }];
+	let edges = vec![LayoutEdge {
+		from: "n1".into(),
+		to: "n2".into(),
+	}];
 	let groups = vec![LayoutGroup {
 		id: "g1".into(),
 		node_ids: vec!["n1".into(), "n2".into()],
@@ -128,10 +164,16 @@ fn controller_drag_wire_and_group_move() {
 #[test]
 fn alt_click_disconnects_port_and_wire_drop_emits_command() {
 	let mut n1 = FlowNode::new("a", "Source", "ingress.test", [100.0, 100.0]);
-	n1.outputs.push(FlowPort::new("out", "out", PortSide::Output, PortKind::Data).with_type_label("json"));
+	n1.outputs
+		.push(FlowPort::new("out", "out", PortSide::Output, PortKind::Data).with_type_label("json"));
 	let mut n2 = FlowNode::new("b", "Sink", "util.log", [450.0, 100.0]);
-	n2.inputs.push(FlowPort::new("in", "in", PortSide::Input, PortKind::Data).with_type_label("int"));
-	let scene = FlowScene { nodes: vec![n1.clone(), n2.clone()], edges: Vec::new(), groups: Vec::new() };
+	n2.inputs
+		.push(FlowPort::new("in", "in", PortSide::Input, PortKind::Data).with_type_label("int"));
+	let scene = FlowScene {
+		nodes: vec![n1.clone(), n2.clone()],
+		edges: Vec::new(),
+		groups: Vec::new(),
+	};
 	let rect = area(0.0, 0.0, 1000.0, 700.0);
 	let mut ctrl = FlowController::new();
 	let out_pos = port_world_pos(&n1, PortSide::Output, "out").unwrap();
@@ -151,14 +193,21 @@ fn alt_click_disconnects_port_and_wire_drop_emits_command() {
 	// Drag to incompatible port populates deny_reason
 	let _ = ctrl.on_pointer_down(rect, &scene, out_pos, false, false);
 	let _ = ctrl.on_pointer_move(rect, &scene, in_pos, |_, _, _, _| ConnectCheck::deny("type mismatch: json -> int"));
-	assert_eq!(ctrl.pending_wire().and_then(|w| w.deny_reason.as_deref()), Some("type mismatch: json -> int"));
+	assert_eq!(
+		ctrl.pending_wire().and_then(|w| w.deny_reason.as_deref()),
+		Some("type mismatch: json -> int")
+	);
 	assert!(ctrl.on_pointer_up(rect, &scene).is_empty());
 
 	// Drag to empty space emits DropWireOnCanvas
 	let _ = ctrl.on_pointer_down(rect, &scene, out_pos, false, false);
-	let _ = ctrl.on_pointer_move(rect, &scene, [out_pos[0] + 120.0, out_pos[1] + 60.0], |_, _, _, _| ConnectCheck::allow());
+	let _ = ctrl.on_pointer_move(rect, &scene, [out_pos[0] + 120.0, out_pos[1] + 60.0], |_, _, _, _| {
+		ConnectCheck::allow()
+	});
 	let dropped = ctrl.on_pointer_up(rect, &scene);
-	assert!(matches!(dropped.as_slice(), [FlowCommand::DropWireOnCanvas { from_node, from_port, from_side: PortSide::Output, .. }] if from_node == "a" && from_port == "out"));
+	assert!(
+		matches!(dropped.as_slice(), [FlowCommand::DropWireOnCanvas { from_node, from_port, from_side: PortSide::Output, .. }] if from_node == "a" && from_port == "out")
+	);
 
 	// Orthogonal routing toggle & smoke
 	ctrl.toggle_wire_routing();
@@ -169,8 +218,16 @@ fn alt_click_disconnects_port_and_wire_drop_emits_command() {
 #[test]
 fn resolve_overlaps_separates_stacked_nodes() {
 	let nodes = vec![
-		LayoutNode { id: "a".into(), width: 240.0, height: 100.0 },
-		LayoutNode { id: "b".into(), width: 240.0, height: 100.0 },
+		LayoutNode {
+			id: "a".into(),
+			width: 240.0,
+			height: 100.0,
+		},
+		LayoutNode {
+			id: "b".into(),
+			width: 240.0,
+			height: 100.0,
+		},
 	];
 	let mut pos = BTreeMap::new();
 	pos.insert("a".into(), [100.0, 100.0]);
@@ -186,19 +243,50 @@ fn resolve_overlaps_separates_stacked_nodes() {
 #[test]
 fn layout_with_groups_keeps_comment_boxes_separate() {
 	let nodes = vec![
-		LayoutNode { id: "a1".into(), width: 240.0, height: 100.0 },
-		LayoutNode { id: "a2".into(), width: 240.0, height: 100.0 },
-		LayoutNode { id: "b1".into(), width: 240.0, height: 100.0 },
-		LayoutNode { id: "b2".into(), width: 240.0, height: 100.0 },
+		LayoutNode {
+			id: "a1".into(),
+			width: 240.0,
+			height: 100.0,
+		},
+		LayoutNode {
+			id: "a2".into(),
+			width: 240.0,
+			height: 100.0,
+		},
+		LayoutNode {
+			id: "b1".into(),
+			width: 240.0,
+			height: 100.0,
+		},
+		LayoutNode {
+			id: "b2".into(),
+			width: 240.0,
+			height: 100.0,
+		},
 	];
 	let edges = vec![
-		LayoutEdge { from: "a1".into(), to: "a2".into() },
-		LayoutEdge { from: "a2".into(), to: "b1".into() },
-		LayoutEdge { from: "b1".into(), to: "b2".into() },
+		LayoutEdge {
+			from: "a1".into(),
+			to: "a2".into(),
+		},
+		LayoutEdge {
+			from: "a2".into(),
+			to: "b1".into(),
+		},
+		LayoutEdge {
+			from: "b1".into(),
+			to: "b2".into(),
+		},
 	];
 	let groups = vec![
-		LayoutGroup { id: "g1".into(), node_ids: vec!["a1".into(), "a2".into()] },
-		LayoutGroup { id: "g2".into(), node_ids: vec!["b1".into(), "b2".into()] },
+		LayoutGroup {
+			id: "g1".into(),
+			node_ids: vec!["a1".into(), "a2".into()],
+		},
+		LayoutGroup {
+			id: "g2".into(),
+			node_ids: vec!["b1".into(), "b2".into()],
+		},
 	];
 	let pos = layout_with_groups(&nodes, &edges, &groups, LayoutOptions::default());
 	let gbs = compute_group_bounds(&nodes, &pos, &groups);

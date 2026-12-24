@@ -5,8 +5,31 @@
 
 ```toml
 [dependencies]
-unuit = { version = "1.0", features = ["layout", "input"] }
+unuit = { path = "../un-uit", features = ["layout", "input"] }
 ```
+
+## 用途に合わせて選ぶ（UNUIT 2.0 クレート・feature 一覧）
+
+| やりたいこと | クレート | 主な feature | 主な入口 |
+|---|---|---|---|
+| コアの配置・入力計算（`no_std`・無依存） | `unuit` | `layout`, `input` | [src/lib.rs](src/lib.rs) |
+| 単行編集・折り返し | `unuit-line` | `edit`, `wrap` | [adapters/unuit-line/](adapters/unuit-line/) |
+| 日本語禁則・省略付きテキスト組版（`cosmic-text`） | `unuit-text` | `ellipsis`, `kinsoku` | [adapters/unuit-text/](adapters/unuit-text/) |
+| 単体 CPU 2D 描画・フォント・物理画素グリッド | `unuit-canvas` | `system-fonts` | [adapters/unuit-canvas/](adapters/unuit-canvas/) |
+| 角丸グラデーション・発光・多角形（追加依存ゼロ） | `unuit-canvas` | `expressive` | `Canvas::rect_radii_gradient` / `radial_gradient` |
+| カラー絵文字・旗・ZWJ リガチャ（Win/Linux/macOS） | `unuit-canvas` | `color-emoji` | `Fonts::add_color_fallback` / `color_emoji_status` |
+| テキスト欄・フォーム・2 ペイン分割 | `unuit-ui` | `(default)`, `forms` | [adapters/unuit-ui/](adapters/unuit-ui/) |
+| 等高の表・行右クリック・3 状態秘密入力 | `unuit-ui` | `data`, `secret` | [Grid / GridEvent::Menu](adapters/unuit-ui/src/form/grid.rs) / [SecretEdit](adapters/unuit-ui/src/secret.rs) |
+| イベントルーティング・ダイアログ・状態保持タブ | `unuit-ui` | `routing`, `workspace` | [routing::Router](adapters/unuit-ui/src/routing.rs) / [workspace::Workspace](adapters/unuit-ui/src/workspace.rs) |
+| ネイティブ窓・位置復元・単一窓ホスト | `unuit-shell` | `(default)` / `--no-default-features` | [adapters/unuit-shell/](adapters/unuit-shell/) |
+| 複数画面・独自描画との合成シェル・設定アプリ | `unuit-shell` | `desktop` | [shell::Desktop](adapters/unuit-shell/src/native/shell.rs) / [app::App](adapters/unuit-shell/src/app.rs) |
+| 画面コード生成・配置推定（`[build-dependencies]`） | `unuit-workbench` | `data`, `canvas`, `live` | [adapters/unuit-workbench/](adapters/unuit-workbench/) |
+| Windows Direct2D / DirectWrite 描画 | `unuit-d2d` | `widgets` | [adapters/unuit-d2d/](adapters/unuit-d2d/) |
+| Linux Fontconfig 探索 | `unuit-fontconfig` | （既定） | [adapters/unuit-fontconfig/](adapters/unuit-fontconfig/) |
+
+`unuit-canvas` と `unuit-ui` は既定 feature を空（`default = []`）とし、`expressive` / `color-emoji` / `shaping` などの任意機能は既定や `canvas` / `desktop` から自動で有効化されません。
+
+1.x（`unuit-field` / `unuit-desktop`）からの移行手順と Before / After 例は [MIGRATION-2.0.md](MIGRATION-2.0.md) を参照してください。
 
 ## 動かしてみる
 
@@ -14,28 +37,19 @@ unuit = { version = "1.0", features = ["layout", "input"] }
 
 ```sh
 cargo run --locked --example package_list --features layout,input
-cargo run --locked --manifest-path adapters/unuit-field/Cargo.toml --features native,system-fonts --example profiles
+cargo run --locked --manifest-path adapters/unuit-shell/Cargo.toml --example profiles
 ```
 
 [一覧の例](examples/package_list.rs) はウィンドウを開かずに配置と入力を試せます。
-[フォームの例](adapters/unuit-field/examples/profiles.rs) は複数列の入力欄と確認画面を表示します。
+[フォームの例](adapters/unuit-shell/examples/profiles.rs) は複数列の入力欄と確認画面を表示します。
 後者にはデスクトップ環境と欧文・日本語フォントが必要です。GNU/Linux では標準のフォント探索に `fc-match` を使います。
 
-## 表示言語を切り替える
+## Workbench と既存画面への部分組み込み
 
-```toml
-[dependencies]
-unuit-field = { version = "1.1", features = ["i18n-toml"] }
-```
-
-[Catalog](adapters/unuit-field/src/i18n.rs) に既定文を登録し、起動時に `load_dir` で利用者の辞書を読み込めます。例えば `fr-FR.toml` に `nav.open = "Ouvrir"` を置くと、登録済みの `nav.open` をフランス語で表示できます。既存言語の部分的な変更も可能です。未知のキーや変数の不一致があるファイルは全体を拒否し、理由を `Report::rejected` に返します。
-
-言語の列挙には `locales`、OS言語と使える書体に応じた選択には `resolve` を使います。選択の保存先はアプリケーションで決めます。組み込み辞書だけなら `i18n` を選ぶとTOMLの依存は増えません。
-
-## Workbench からアプリを作る
+視覚的な設計は [Workbench](adapters/unuit-shell/examples/workbench/) が入口です。
 
 ```sh
-cargo run --locked --manifest-path adapters/unuit-field/Cargo.toml --example workbench --features shell,data -- --new-app viewer
+cargo run --locked --manifest-path adapters/unuit-shell/Cargo.toml --example workbench --features desktop -- --new-app viewer
 cargo test --manifest-path viewer/Cargo.toml
 cargo run --manifest-path viewer/Cargo.toml
 ```
@@ -45,23 +59,15 @@ cargo run --manifest-path viewer/Cargo.toml
 
 ### 既存の画面に一部だけ組み込む
 
-上記の `--new-app viewer` を `--export-form viewer/home.unui 1 panel.rs` に替えると、指定グループのフォームだけを新規ファイルに出力できます。`mod panel;` で読み込み、`MountedForm::new(panel::form())` を保持して、親の描画面と矩形を `paint` に渡します。必要な feature は `standard`、表・ツリーには `data`、数値には `numeric` です。
+上記の `--new-app viewer` を `--export-form viewer/home.unui 1 panel.rs` に替えると、指定グループのフォームだけを新規ファイルに出力できます。`mod panel;` で読み込み、`MountedForm::new(panel::form())` を保持して、親の描画面と矩形を `paint` に渡します。必要な feature は `unuit-ui` の `forms`、表・ツリーには `data` です。
 
-ボタンだけのグループには `--export-actions FILE.unui GROUP_ID buttons.rs` も使えます。生成物は依存のない Rust です。`ACTIONS` の順序で描画し、非表示項目は描画・当たり判定の前に除外します。押下と解放で `button.target(対象ID)` が同じ `Some` のときだけ、製品側で命令を実行します。定期的に再生成する場合はビルド依存に `codegen` を指定し、[generate_region](adapters/unuit-field/src/codegen.rs) で接続を検査します。
+ボタンだけのグループには `--export-actions FILE.unui GROUP_ID buttons.rs` も使えます。生成物は依存のない Rust です。`ACTIONS` の順序で描画し、非表示項目は描画・当たり判定の前に除外します。押下と解放で `button.target(対象ID)` が同じ `Some` のときだけ、製品側で命令を実行します。定期的に再生成する場合は `[build-dependencies]` に `unuit-workbench` を指定し、[generate_region](adapters/unuit-workbench/src/codegen.rs) で接続を検査します。
 
 既存の矩形も移す場合は、先頭に `UNRECT 1 基準幅 基準高 最小幅 最小高`、以降に `ID 基準辺 X Y 幅 高さ` を空白区切りで記録します。単位は親領域内の DIP です。横は左・右・伸縮・中央（L/R/X/C）、縦は上・下・伸縮・中央（T/B/Y/C）を組み合わせます。例えば `3 RT 640 20 120 36` は右上基準です。
 
-自動推定には `unuit_field::LayoutCapture::from_placements(parent, region.placements(), |hit| Some(hit.id))`（ID が u32 の場合）、独自描画には `LayoutCapture::new([幅, 高さ])` と `record(id, [x, y, 幅, 高さ])` を使います。同じ画面状態で基準・幅変更・高さ変更の各 `encode()?` を保存し、`--infer-layout home.unui home.unrect base.frame wide.frame tall.frame` に渡します。最小寸法は採取した各軸の最小値です。列の切替など配置規則が変わる区間は別々に採取し、未使用の寸法でも照合してください。
+自動推定には `unuit_ui::LayoutCapture::from_placements(parent, region.placements(), |hit| Some(hit.id))`（ID が u32 の場合）、独自描画には `LayoutCapture::new([幅, 高さ])` と `record(id, [x, y, 幅, 高さ])` を使います。同じ画面状態で基準・幅変更・高さ変更の各 `encode()?` を保存し、`--infer-layout home.unui home.unrect base.frame wide.frame tall.frame` に渡します。最小寸法は採取した各軸の最小値です。列の切替など配置規則が変わる区間は別々に採取し、未使用の寸法でも照合してください。
 
 Workbench の `--import-layout home.unui capture.txt home.unrect` で部品に結び付け、`--layout home.unui home.unrect` でドラッグ編集します。保存した新しい版を `--export-layout home.unui workbench_form_000001.unrect geometry.rs` または `codegen::generate_layout` に渡します。生成した `geometry::bounds(id, 幅, 高さ)` の結果を描画と入力で共有し、未移行の ID は親で配置します。
-
-## 用途に合わせて選ぶ
-
-- 単一のフォームは [Form::build と native::run_system](adapters/unuit-field/src/native.rs) で起動できます。自前のフォントには同じフォームを `native::run` に渡します。
-- 設定画面は [App](adapters/unuit-field/src/app.rs)、複数の画面や独自描画との組み合わせは [Page::stage と Desktop](adapters/unuit-field/src/native/shell.rs)、視覚的な設計は [Workbench](adapters/unuit-field/examples/workbench/) が入口です。
-- イベントループをアプリが管理する場合は [Router](adapters/unuit-field/src/routing.rs) と `Form::paint_all` で同じフォームを組み込めます。
-- 既存の描画器に組み込むときは [コア](src/lib.rs) の配置と入力、[unuit-line](adapters/unuit-line/) の単行編集や折り返しを個別に使えます。
-- 文字組みと描画には [unuit-desktop](adapters/unuit-desktop/)、Windows の Direct2D と DirectWrite には [unuit-d2d](adapters/unuit-d2d/) があります。
 
 ## ライセンス
 

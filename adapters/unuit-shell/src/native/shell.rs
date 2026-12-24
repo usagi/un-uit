@@ -1,0 +1,1543 @@
+//! Retained pages on a single event loop. Window IDs, page IDs and row IDs
+//! have distinct scopes. Workers reply to a specific window lifetime.
+pub mod dock_ui;
+mod docking;
+pub mod layers;
+mod panes;
+mod view_input;
+pub use view_input::{ViewInput, ViewKey};
+pub mod screen;
+pub mod spaces;
+use super::*;
+use layers::{Composition, Layer, Layout};
+use std::sync::mpsc;
+use unuit_ui::{Choice, Severity};
+use winit::{
+	event::{ElementState, MouseButton},
+	keyboard::{Key, NamedKey},
+};
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Effect<K> {
+	Keep,
+	/// Compare declared region revisions and geometry on each visible composed page.
+	Changed,
+	Redraw,
+	Refresh,
+	Push(K),
+	Back,
+	Open(K),
+	/// Present a live auxiliary screen in the main window, or release it.
+	Join,
+	Detach,
+	/// Dismiss an auxiliary window, including a passive preview.
+	Dismiss(K),
+	Close,
+	Quit,
+}
+pub enum Signal<K, M> {
+	/// Once per window lifetime, before the first paint. Capture ReplyTo for workers.
+	Opened,
+	Input(Outcome<K>),
+	Message(M),
+	CloseRequested,
+	Escape,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Address<K> {
+	window: K,
+	generation: u64,
+}
+pub struct ReplyTo<K, M> {
+	pane: Option<K>,
+	address: Address<K>,
+	send: mpsc::Sender<(Address<K>, M)>,
+	wake: Wake,
+}
+impl<K: Copy, M> Clone for ReplyTo<K, M> {
+	fn clone(&self) -> Self {
+		Self {
+			pane: self.pane,
+			address: self.address,
+			send: self.send.clone(),
+			wake: self.wake.clone(),
+		}
+	}
+}
+impl<K: Copy, M> ReplyTo<K, M> {
+	/// Source pane of this input. None for root and window signals.
+	pub fn pane(&self) -> Option<K> {
+		self.pane
+	}
+	/// True means queued. Delivery also requires that the original window is still open.
+	pub fn post(&self, value: M) -> bool {
+		self.send.send((self.address, value)).is_ok() && self.wake.wake()
+	}
+	/// Queue a message and request that the primary window be unminimized, shown, and focused.
+	pub fn bring_to_front(&self, value: M) -> bool {
+		self.send.send((self.address, value)).is_ok() && self.wake.bring_to_front()
+	}
+}
+type Rows<S, K> = fn(&S, &Form<K>) -> Vec<Choice<K>>;
+type Draw<S, K> = fn(&S, &Form<K>, Bounds, &mut Canvas<'_>) -> Result<()>;
+type HitTest<S, K> = fn(&S, &Form<K>, Bounds, f32, f32) -> Option<K>;
+struct Side<S, K> {
+	width: f32,
+	height: f32,
+	draw: Draw<S, K>,
+	hit: Option<HitTest<S, K>>,
+}
+struct Scope<S, K> {
+	key: fn(&S) -> Option<K>,
+	build: fn(&S) -> Form<K>,
+	current: Option<Option<K>>,
+}
+/// Absolute cursor position and the clipped plot at gesture start.
+/// Snapshot the model transform on press when the gesture moves the plot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scrub {
+	pub bounds: Bounds,
+	pub x: f32,
+	pub y: f32,
+	pub pressed: bool,
+}
+type TrackValue<S> = fn(&mut S, Scrub);
+type SampleFn<S, K, M> = fn(&mut S, (K, K), K, Scrub) -> Option<M>;
+enum Tracker<S> {
+	Plain(TrackValue<S>),
+	Keyed,
+}
+type Preview<S, K> = fn(&S, Bounds, Scrub) -> Option<Layer<K>>;
+struct Handle<S, K> {
+	id: K,
+	preview: Preview<S, K>,
+	commit: TrackValue<S>,
+}
+type PaneBuilder<S, K> = fn(&S) -> Vec<(K, Form<K>)>;
+struct PaneScope<S, K> {
+	revision: fn(&S) -> u64,
+	build: PaneBuilder<S, K>,
+	current: Option<u64>,
+}
+#[cfg(feature = "live")]
+type ProbeFn<S, K> = fn(&S, (K, K), Layer<K>, f32, f32) -> Option<(u32, screen::Probe)>;
+pub struct Page<S, K> {
+	#[cfg(feature = "live")]
+	probe: Option<ProbeFn<S, K>>,
+	input: Option<Box<view_input::Route<S, K>>>,
+	pane_scope: Option<PaneScope<S, K>>,
+	handles: Vec<Handle<S, K>>,
+	scrubs: Vec<(K, Tracker<S>)>,
+	scope: Option<Scope<S, K>>,
+	id: K,
+	form: Form<K>,
+	panes: panes::Deck<K>,
+	lists: Vec<(K, Rows<S, K>)>,
+	side: Option<Side<S, K>>,
+	composition: Option<Composition<S, K>>,
+	links: Vec<(K, Effect<K>)>,
+	tabs: Vec<K>,
+}
+impl<S, K: Copy + Eq + std::fmt::Debug> Page<S, K> {
+	// Logical field focus does not capture the pointer. Route::dispatch
+	// already limits keyboard input to the view that owns focus.
+	fn view_blocked(&mut self) -> bool {
+		if self.panes.active_mut(&mut self.form).recording().is_some() {
+			return true;
+		}
+		self.form.composing() || self.form.sliding().is_some() || self.panes.busy()
+	}
+	pub fn new(id: K, form: Form<K>) -> Self {
+		Self {
+			id,
+			form,
+			lists: vec![],
+			scrubs: vec![],
+			#[cfg(feature = "live")]
+			probe: None,
+			input: None,
+			pane_scope: None,
+			handles: vec![],
+			panes: panes::Deck::default(),
+			scope: None,
+			side: None,
+			composition: None,
+			links: vec![],
+			tabs: vec![],
+		}
+	}
+	/// Receive input for interactive layers. Return true after visual changes;
+	/// also bump the corresponding paint revision. Coordinates are logical and relative to the full layer.
+	pub fn view_input(mut self, handler: fn(&mut S, K, Bounds, ViewInput) -> bool) -> Self {
+		self.input = Some(Box::new(view_input::Route::new(handler)));
+		self
+	}
+	/// Bind a scrollable standard form to the layer of the same ID.
+	/// Tab order is the root followed by registration order, independent of z order.
+	/// Keep action IDs unique across the page. Hidden layers retain their drafts.
+	pub fn pane(mut self, id: K, form: Form<K>) -> Self {
+		self.panes.push(id, form);
+		self
+	}
+	/// Track a continuous value without taking keyboard focus. Coordinates
+	/// are absolute logical positions and may leave the clipped layer during
+	/// a drag. Each sample schedules Changed. Use actions for discrete commands.
+	pub fn scrub(mut self, id: K, change: TrackValue<S>) -> Self {
+		self.scrubs.push((id, Tracker::Plain(change)));
+		self
+	}
+	/// A dock handle previews a passive overlay while dragging. Return None
+	/// for invalid destinations. Only release over a valid target commits.
+	/// Escape, focus loss, resize or leaving the window discard the preview.
+	pub fn dock_handle(mut self, id: K, preview: Preview<S, K>, commit: TrackValue<S>) -> Self {
+		self.handles.push(Handle { id, preview, commit });
+		self.scrub(id, |_, _| {})
+	}
+	/// Populate an existing list at startup and on Refresh. Use variable_list
+	/// to retain a pixel scroll anchor across insertions.
+	pub fn rows(mut self, id: K, source: Rows<S, K>) -> Self {
+		self.lists.push((id, source));
+		self
+	}
+	/// Rebuild a details form on entry only when its target changes.
+	/// Store drafts per target in the model via Input before leaving.
+	pub fn scoped(mut self, key: fn(&S) -> Option<K>, build: fn(&S) -> Form<K>) -> Self {
+		self.scope = Some(Scope { key, build, current: None });
+		self
+	}
+	/// Generate a composed page's panes on entry. The same revision retains
+	/// the previous forms, edits and scroll offsets. Owns the entire pane set.
+	pub fn scoped_panes(mut self, revision: fn(&S) -> u64, build: PaneBuilder<S, K>) -> Self {
+		self.pane_scope = Some(PaneScope {
+			revision,
+			build,
+			current: None,
+		});
+		self
+	}
+	fn enter(&mut self, s: &S, style: PanelStyle<K>) -> Result<()> {
+		if let Some(scope) = &mut self.pane_scope {
+			let rev = (scope.revision)(s);
+			if scope.current != Some(rev) {
+				if scope.current.is_none() && !self.panes.is_empty() {
+					return Err("scoped panes cannot replace static panes".into());
+				}
+				let mut deck = panes::Deck::default();
+				for (id, form) in (scope.build)(s) {
+					if self.scrubs.iter().any(|(k, _)| *k == id) {
+						return Err("scoped pane conflicts with scrub".into());
+					}
+					deck.push(id, form)
+				}
+				deck.prepare(style, self.composition.is_some())?;
+				self.panes = deck;
+				scope.current = Some(rev);
+			}
+		}
+		if let Some(scope) = &mut self.scope {
+			let key = (scope.key)(s);
+			if scope.current != Some(key) {
+				self.form = (scope.build)(s);
+				scope.current = Some(key);
+				self.refresh(s)?;
+			}
+		}
+		Ok(())
+	}
+	/// Reserve action IDs for custom tab headers. Deliver Activate after a
+	/// matched press/release without requiring a duplicate root form button.
+	/// Existing controls always retain their own enabled and activation rules.
+	pub fn tab_actions(mut self, ids: impl IntoIterator<Item = K>) -> Self {
+		self.tabs.extend(ids);
+		self
+	}
+	fn standalone_tab(&self, id: K) -> bool {
+		self.tabs.contains(&id) && self.form.index(id).is_none()
+	}
+	fn activate_layer(&mut self, id: K) -> Outcome<K> {
+		if self.standalone_tab(id) {
+			Outcome::Activate(id)
+		} else {
+			self.form.activate(id)
+		}
+	}
+
+	pub fn on(mut self, action: K, effect: Effect<K>) -> Self {
+		self.links.push((action, effect));
+		self
+	}
+	/// Place the standard form and any number of clipped views in the
+	/// content rectangle. Options.width and height specify its minimum size.
+	/// Changing a revision must account for every visible model change.
+	pub fn compose(
+		mut self,
+		height: f32,
+		arrange: fn(&S, Bounds) -> Layout<K>,
+		draw: fn(&S, Layer<K>, &mut Canvas<'_>) -> Result<()>,
+	) -> Self {
+		self.composition = Some(Composition {
+			height,
+			renderer: layers::Renderer::Plain(arrange, draw),
+		});
+		self
+	}
+	/// Like [Self::compose], but accepts captures and fallible layout. The two
+	/// callbacks are boxed once at registration, never per frame.
+	pub fn compose_with(
+		mut self,
+		height: f32,
+		arrange: impl Fn(&S, Bounds) -> Result<Layout<K>> + 'static,
+		draw: impl Fn(&S, Layer<K>, &mut Canvas<'_>) -> Result<()> + 'static,
+	) -> Self {
+		self.composition = Some(Composition {
+			height,
+			renderer: layers::Renderer::Captured(Box::new(arrange), Box::new(draw)),
+		});
+		self
+	}
+	/// Register forms once in tab order. The model supplies the center revision
+	/// and optional folded pane to display instead. Use [Self::compose_with]
+	/// with [layers::StageLayout::arrange] for custom overlays and hit testing.
+	/// The root dock must stay visible. Set Options.width and height large
+	/// enough for the root, the minimum center, and any compact docks.
+	///
+	/// ```no_run
+	/// use unuit::layout::{Dock,Edge};
+	/// use unuit_shell::{self as native, shell::{Page,layers::{StageLayout,StagePane}}};
+	/// use unuit_ui::{Action,Form,Input,standard::Surface};
+	/// fn page() -> native::Result<Page<bool,u32>> {
+	///     let root = Form::build([Input::new(1,"Search").build()])?;
+	///     let actions = Form::build([Action::new(2,"Apply").build()])?;
+	///     let side = StagePane::new(10, actions, Dock::new(Edge::Right,220.,260.).collapse(1,0.))
+	///         .compact(Dock::fixed(Edge::Bottom,72.));
+	///     let stage = StageLayout { root: Dock::fixed(Edge::Top,100.), center: 20, minimum: [300.,180.] };
+	///     let colors = [0x313857,0x357557];
+	///     Ok(Page::new(0,root).stage(380.,stage,[side],|saved:&bool| (*saved as u64,None),
+	///         move |saved,layer,c| { c.rect(layer.bounds,8.,colors[*saved as usize],0.); Ok(()) }))
+	/// }
+	/// ```
+	pub fn stage<const N: usize>(
+		mut self,
+		height: f32,
+		stage: layers::StageLayout<K>,
+		panes: [layers::StagePane<K>; N],
+		state: impl Fn(&S) -> (u64, Option<K>) + 'static,
+		draw: impl Fn(&S, Layer<K>, &mut Canvas<'_>) -> Result<()> + 'static,
+	) -> Self
+	where
+		K: 'static,
+	{
+		let slots = panes.each_ref().map(|p| (p.id, p.dock, p.compact));
+		for p in panes {
+			self = self.pane(p.id, p.form)
+		}
+		self.compose_with(
+			height,
+			move |s, b| {
+				let (revision, open) = state(s);
+				stage.arrange(b, slots, revision, open)
+			},
+			draw,
+		)
+	}
+	/// Right pane in logical units. Hit tests return the ID of an enabled
+	/// form action, so keyboard and pointer dispatch share the same path.
+	pub fn view(mut self, width: f32, height: f32, draw: Draw<S, K>, hit: Option<HitTest<S, K>>) -> Self {
+		self.side = Some(Side { width, height, draw, hit });
+		self
+	}
+	fn refresh(&mut self, s: &S) -> Result<()> {
+		for &(id, source) in &self.lists {
+			let rows = source(s, &self.form);
+			self.form.replace_choices(id, rows).map_err(|e| format!("list {id:?}: {e:?}"))?;
+		}
+		Ok(())
+	}
+}
+#[derive(Default)]
+struct Pointer<K> {
+	at: Option<(f32, f32)>,
+	press: Option<K>,
+}
+impl<K: Copy + Eq> Pointer<K> {
+	fn button(&mut self, down: bool, hit: Option<K>) -> Option<K> {
+		if down {
+			self.press = hit;
+			None
+		} else {
+			self.press.take().filter(|k| Some(*k) == hit)
+		}
+	}
+}
+pub struct WindowSpec<S, K> {
+	joined: bool,
+	satellite: Option<docking::Satellite<S, K>>,
+	id: K,
+	options: Options<K>,
+	pages: Vec<Page<S, K>>,
+	path: Vec<usize>,
+	host: Host<K>,
+	output: Option<Output>,
+	generation: u64,
+	visible: bool,
+	notified: bool,
+	dirty: bool,
+	occluded: bool,
+	frames: u64,
+	pointer: Pointer<K>,
+	#[cfg(windows)]
+	last_client: Option<winit::dpi::PhysicalPosition<f64>>,
+	scrubbing: Option<(K, Bounds)>,
+	layers: layers::State<K>,
+	passive: bool,
+}
+impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
+	pub fn new(id: K, options: Options<K>, home: Page<S, K>) -> Self {
+		let mut host = Host::default();
+		host.router.style = options.style;
+		Self {
+			id,
+			options,
+			pages: vec![home],
+			joined: false,
+			satellite: None,
+			path: vec![0],
+			host,
+			output: None,
+			generation: 0,
+			visible: false,
+			notified: false,
+			dirty: true,
+			occluded: false,
+			frames: 0,
+			layers: layers::State::default(),
+			pointer: Pointer { at: None, press: None },
+			#[cfg(windows)]
+			last_client: None,
+			scrubbing: None,
+			passive: false,
+		}
+	}
+	pub fn page(mut self, page: Page<S, K>) -> Self {
+		self.pages.push(page);
+		self
+	}
+	/// Ask the OS for an inactive, click-through window. Fail on a rejected
+	/// hit-test request instead of silently using an interactive fallback.
+	pub fn passive(mut self) -> Self {
+		self.passive = true;
+		self.options.attributes = self.options.attributes.with_active(false).with_visible(false);
+		self
+	}
+	fn index(&self) -> usize {
+		*self.path.last().unwrap()
+	}
+	fn address(&self) -> Address<K> {
+		Address {
+			window: self.id,
+			generation: self.generation,
+		}
+	}
+	fn retire(&mut self) -> Result<()> {
+		self.hide();
+		self.notified = false;
+		self.generation = self.generation.checked_add(1).ok_or("window generation exhausted")?;
+		Ok(())
+	}
+	fn arrange(&mut self, s: &S) -> Result<()> {
+		let Some(o) = &self.output else { return Ok(()) };
+		let Some(comp) = &self.pages[self.index()].composition else {
+			return Ok(());
+		};
+		let z = o.window.scale_factor() as f32;
+		let size = o.window.inner_size();
+		let pad = self.options.margin as f32;
+		let viewport = area(
+			pad,
+			pad,
+			(size.width as f32 / z - 2. * pad).max(self.options.width as f32),
+			(size.height as f32 / z - 2. * pad).max(comp.height),
+		);
+		let mut next = match &comp.renderer {
+			layers::Renderer::Captured(f, _) => f(s, viewport)?,
+			layers::Renderer::Plain(f, _) => f(s, viewport),
+			layers::Renderer::Scoped(f, _) => f(s, (self.id, self.pages[self.index()].id), viewport),
+		};
+		let j = self.index();
+		let page = &mut self.pages[j];
+		for layer in next.layers.iter().filter(|l| l.input.is_some()) {
+			if page.input.is_none()
+				|| layer.passive
+				|| layer.action.is_some()
+				|| page.panes.contains(layer.id)
+				|| page.scrubs.iter().any(|p| p.0 == layer.id)
+				|| next.layers.iter().filter(|p| p.id == layer.id).count() != 1
+			{
+				return Err("ambiguous interactive layer".into());
+			}
+		}
+		for (id, _) in &page.scrubs {
+			let mut matches = next.layers.iter().filter(|v| v.id == *id);
+			if let Some(v) = matches.next()
+				&& (v.passive || v.action.is_some() || matches.next().is_some())
+			{
+				return Err("ambiguous scrub layer".into());
+			}
+		}
+		if self
+			.scrubbing
+			.is_some_and(|(id, b)| !next.layers.iter().any(|v| v.id == id && v.visible() == b))
+		{
+			self.scrubbing = None;
+		}
+		if let Some((id, bounds)) = self.scrubbing
+			&& let Some((x, y)) = self.pointer.at
+			&& let Some(h) = page.handles.iter().find(|h| h.id == id)
+			&& let Some(layer) = (h.preview)(
+				s,
+				viewport,
+				Scrub {
+					bounds,
+					x,
+					y,
+					pressed: false,
+				},
+			) {
+			if next.layers.iter().any(|v| v.id == layer.id) || page.panes.contains(layer.id) {
+				return Err("duplicate dock preview ID".into());
+			}
+			next.layers.push(layer.pass_through());
+		}
+		if page.panes.arrange(&mut next, &mut page.form, &o.window)? {
+			self.layers.cache.invalidate_form();
+			self.dirty = true;
+		}
+		if let Some(old) = &self.layers.layout {
+			// A live value may change on every drag step. Only a geometry
+			// change invalidates the captured pointer.
+			if old.form != next.form {
+				self.host.router.invalidate();
+			}
+			self.dirty |= old.form != next.form || old.form_revision != next.form_revision;
+		}
+		if self.layers.update(next, viewport) && !self.occluded && o.window.is_minimized() != Some(true) {
+			o.window.request_redraw()
+		}
+		Ok(())
+	}
+	fn invalidate(&mut self) {
+		self.scrubbing = None;
+		self.layers = layers::State::default();
+		self.pointer.press = None;
+		self.host.router.invalidate();
+		self.redraw()
+	}
+	fn redraw(&mut self) {
+		self.layers.cache.reset();
+		self.dirty = true;
+		if let Some(o) = &self.output
+			&& !self.occluded
+			&& o.window.is_minimized() != Some(true)
+		{
+			o.window.request_redraw()
+		}
+	}
+	fn moving_blocked(&self) -> bool {
+		let p = &self.pages[self.index()];
+		p.form.composing() || p.panes.composing() || self.passive || self.satellite.is_some()
+	}
+	fn rebind(&mut self, output: Option<Output>) -> Option<Output> {
+		let j = self.index();
+		let p = &mut self.pages[j];
+		p.panes.suspend(self.output.as_ref().map(|o| o.window.as_ref()));
+		p.form.set_active(false);
+		if let Some(o) = &self.output {
+			o.window.set_ime_allowed(false);
+		}
+		self.host = Host::default();
+		self.host.router.style = self.options.style;
+		let old = std::mem::replace(&mut self.output, output);
+		p.panes
+			.resume(&mut p.form, self.output.as_ref().is_some_and(|o| o.window.has_focus()));
+		if let Some(o) = &self.output {
+			self.host.sync_ime(&p.form, &o.window);
+			p.panes.sync(&o.window);
+		}
+		self.occluded = false;
+		self.pointer.at = None;
+		#[cfg(windows)]
+		{
+			self.last_client = None;
+		}
+		self.invalidate();
+		old
+	}
+	fn navigate(&mut self, model: &S, next: Option<K>) -> Result<()> {
+		let old = self.index();
+		if self.pages[old].form.composing() || self.pages[old].panes.composing() {
+			return Ok(());
+		}
+		if let Some(id) = next {
+			let i = self
+				.pages
+				.iter()
+				.position(|p| p.id == id)
+				.ok_or_else(|| format!("unknown page {id:?}"))?;
+			if i == old {
+				return Ok(());
+			}
+			if let Some(pos) = self.path.iter().position(|&v| v == i) {
+				self.path.truncate(pos + 1)
+			} else {
+				self.path.push(i)
+			}
+		} else if self.path.len() > 1 {
+			self.path.pop();
+		} else {
+			return Ok(());
+		}
+		let i = self.index();
+		// Scoped screens must not receive a worker reply meant for a prior
+		// page, even after a round trip to the same page ID.
+		if matches!(
+			self.pages[old].composition.as_ref().map(|c| &c.renderer),
+			Some(layers::Renderer::Scoped(..))
+		) {
+			self.generation = self.generation.checked_add(1).ok_or("page generation exhausted")?;
+		}
+		let was_pane = self.pages[old].panes.suspend(self.output.as_ref().map(|o| o.window.as_ref()));
+		let active = self.pages[old].form.is_active() || was_pane;
+		self.pages[old].form.set_active(false);
+		self.pages[i].enter(model, self.options.style)?;
+		let page = &mut self.pages[i];
+		page.panes.resume(&mut page.form, active);
+		self.host = Host::default();
+		self.host.router.style = self.options.style;
+		self.invalidate();
+		if let Some(o) = &self.output {
+			self.host.sync_ime(&self.pages[i].form, &o.window)
+		}
+		Ok(())
+	}
+	fn hide(&mut self) {
+		self.visible = false;
+		self.output = None;
+		let i = self.index();
+		self.pages[i].form.set_active(false);
+		self.pages[i].panes.suspend(None);
+		self.pointer.at = None;
+		#[cfg(windows)]
+		{
+			self.last_client = None;
+		}
+		self.host = Host::default();
+		self.host.router.style = self.options.style;
+		self.invalidate();
+	}
+	fn pointer(&mut self, s: &S, event: &WindowEvent) -> Option<K> {
+		let page = &self.pages[self.index()];
+		let side = page.side.as_ref();
+		let window = &self.output.as_ref()?.window;
+		let z = window.scale_factor() as f32;
+		match event {
+			WindowEvent::CursorMoved { position, .. } => {
+				#[cfg(windows)]
+				{
+					self.last_client = Some(*position);
+				}
+				self.pointer.at = Some((position.x as f32 / z, position.y as f32 / z));
+			}
+			// Winit 0.30 on Windows deduplicates WM_MOUSEMOVE across leave/enter.
+			// Recover only a position, never the previous press or hit target.
+			#[cfg(windows)]
+			WindowEvent::CursorEntered { .. } => {
+				self.pointer.at = self.last_client.map(|p| (p.x as f32 / z, p.y as f32 / z));
+			}
+			WindowEvent::MouseInput {
+				button: MouseButton::Left,
+				state,
+				..
+			} => {
+				if page.composition.is_some() {
+					let allowed =
+						|id| (page.form.enabled(id) || page.standalone_tab(id)) && page.form.is_active() && !page.form.composing();
+					let click = self.layers.button(self.pointer.at, *state == ElementState::Pressed);
+					if self.layers.press.is_some_and(|(_, id, _)| !allowed(id)) {
+						self.layers.press = None;
+					}
+					return click.filter(|&id| allowed(id));
+				}
+				let side = side?;
+				let hit = side.hit?;
+				let size = window.inner_size();
+				let pad = self.options.margin as f32;
+				let b = area(
+					size.width as f32 / z - pad - side.width,
+					pad,
+					side.width,
+					size.height as f32 / z - 2. * pad,
+				);
+				let id = self
+					.pointer
+					.at
+					.filter(|&(x, y)| b.contains(x, y))
+					.and_then(|(x, y)| hit(s, &page.form, b, x, y))
+					.filter(|&id| page.form.enabled(id) && page.form.is_active() && !page.form.composing());
+				return self.pointer.button(*state == ElementState::Pressed, id);
+			}
+			WindowEvent::CursorLeft { .. }
+			| WindowEvent::Focused(false)
+			| WindowEvent::Resized(_)
+			| WindowEvent::ScaleFactorChanged { .. }
+			| WindowEvent::Occluded(true) => {
+				if !cfg!(windows) || !matches!(event, WindowEvent::Resized(_)) {
+					self.pointer.at = None;
+				}
+				self.scrubbing = None;
+				self.layers.press = None;
+				self.pointer.press = None
+			}
+			_ => (),
+		}
+		None
+	}
+}
+type PaneOwner<S, K> = fn(&S, K) -> K;
+pub struct Desktop<S, K> {
+	model: S,
+	windows: Vec<WindowSpec<S, K>>,
+	fonts: Option<Fonts>,
+	dock: Option<dock_ui::Host<S, K>>,
+	movable: Vec<(K, PaneOwner<S, K>)>,
+}
+impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
+	pub fn new(model: S, main: WindowSpec<S, K>) -> Self {
+		Self {
+			model,
+			windows: vec![main],
+			fonts: None,
+			dock: None,
+			movable: vec![],
+		}
+	}
+	pub fn with_fonts(mut self, fonts: Fonts) -> Self {
+		self.fonts = Some(fonts);
+		self
+	}
+	pub fn window(mut self, child: WindowSpec<S, K>) -> Self {
+		self.windows.push(child);
+		self
+	}
+	// Move only the presentation surface. Routing identity, pending replies,
+	// draft fields, undo buffers and the page stack stay on the logical window.
+	fn transfer_screen(&mut self, i: usize, join: bool) -> bool {
+		if i == 0 || i >= self.windows.len() || self.windows.iter().enumerate().any(|(j, w)| j != i && w.joined) {
+			return false;
+		}
+		let (head, tail) = self.windows.split_at_mut(i);
+		let main = &mut head[0];
+		let child = &mut tail[0];
+		if child.joined == join || !child.visible || main.moving_blocked() || child.moving_blocked() {
+			return false;
+		}
+		if join {
+			if main.output.is_none() || child.output.is_none() {
+				return false;
+			}
+			let out = main.rebind(None);
+			child.rebind(out);
+		} else {
+			let out = child.rebind(None);
+			main.rebind(out);
+		}
+		child.joined = join;
+		true
+	}
+	fn target(&self, addr: Address<K>) -> Option<usize> {
+		self.windows.iter().position(|w| w.visible && w.address() == addr)
+	}
+	fn prepare(&mut self) -> Result<()> {
+		let ids: Vec<_> = self.windows.iter().map(|w| w.id).collect();
+		for (i, w) in self.windows.iter_mut().enumerate() {
+			if ids[..i].contains(&w.id) {
+				return Err(format!("duplicate window {:?}", w.id).into());
+			}
+			let pages: Vec<_> = w.pages.iter().map(|p| p.id).collect();
+			for (j, p) in w.pages.iter_mut().enumerate() {
+				p.panes.prepare(w.options.style, p.composition.is_some())?;
+				for (i, id) in p.tabs.iter().enumerate() {
+					if p.composition.is_none() || p.form.index(*id).is_some() || p.tabs[..i].contains(id) {
+						return Err("tab actions must have unique IDs outside the root form".into());
+					}
+				}
+				for (i, (id, _)) in p.scrubs.iter().enumerate() {
+					if p.composition.is_none() || p.panes.contains(*id) || p.scrubs[..i].iter().any(|(k, _)| k == id) {
+						return Err("scrub requires a unique custom layer".into());
+					}
+				}
+				if p.composition
+					.as_ref()
+					.is_some_and(|v| p.side.is_some() || !v.height.is_finite() || v.height <= 0.)
+					|| pages[..j].contains(&p.id)
+					|| p.side
+						.as_ref()
+						.is_some_and(|v| !v.width.is_finite() || v.width <= 0. || !v.height.is_finite() || v.height < 0.)
+				{
+					return Err(format!("invalid page {:?}", p.id).into());
+				}
+				for (n, (id, _)) in p.lists.iter().enumerate() {
+					if p.lists[..n].iter().any(|(k, _)| k == id) {
+						return Err(format!("duplicate list {id:?}").into());
+					}
+				}
+				for (n, (id, e)) in p.links.iter().enumerate() {
+					if p.links[..n].iter().any(|(k, _)| k == id)
+						|| match e {
+							Effect::Open(k) => !ids.contains(k),
+							Effect::Dismiss(k) => !ids[1..].contains(k),
+							Effect::Push(k) => !pages.contains(k),
+							_ => false,
+						} {
+						return Err(format!("invalid route {id:?}").into());
+					}
+				}
+				if p.scope.is_some() || p.pane_scope.is_some() {
+					p.enter(&self.model, w.options.style)?
+				} else {
+					p.refresh(&self.model)?
+				}
+			}
+		}
+		self.check_satellites()?;
+		self.windows[0].visible = true;
+		Ok(())
+	}
+	pub fn run<M: 'static>(self, mut hook: impl FnMut(&mut S, K, K, &mut Form<K>, Signal<K, M>, ReplyTo<K, M>) -> Effect<K>) -> Result<S> {
+		self.run_with_root(move |state, window, page, form, signal, reply| (hook(state, window, page, form, signal, reply), None))
+	}
+	/// As run, with an optional atomic replacement for the root toolbar.
+	/// Returning a replacement cancels the old input route before repainting.
+	/// Retained panes (including their drafts) are unaffected. Hosts must check
+	/// for pending edits before replacing an editable root.
+	pub fn run_with_root<M: 'static>(
+		self,
+		mut hook: impl FnMut(&mut S, K, K, &mut Form<K>, Signal<K, M>, ReplyTo<K, M>) -> (Effect<K>, Option<Form<K>>),
+	) -> Result<S> {
+		self.run_page(
+			|_, _, _, _| None,
+			|desktop, i, s, reply| {
+				let state = &mut desktop.model;
+				let w = &mut desktop.windows[i];
+				let window = w.id;
+				let j = w.index();
+				let p = &mut w.pages[j];
+				let form = if matches!(s, Signal::Input(_)) {
+					p.panes.active_mut(&mut p.form)
+				} else {
+					&mut p.form
+				};
+				let (effect, next) = hook(state, window, p.id, form, s, reply);
+				if let Some(mut next) = next {
+					let focus = p.form.focus();
+					next.set_active(p.form.is_active());
+					if let Some(id) = focus {
+						next.focus_on(id);
+					}
+					p.form = next;
+					w.invalidate();
+				}
+				Ok(effect)
+			},
+		)
+	}
+	fn run_page<M: 'static>(
+		mut self,
+		sample: SampleFn<S, K, M>,
+		hook: impl FnMut(&mut Desktop<S, K>, usize, Signal<K, M>, ReplyTo<K, M>) -> Result<Effect<K>>,
+	) -> Result<S> {
+		self.prepare()?;
+		let events = EventLoop::new()?;
+		events.set_control_flow(ControlFlow::Wait);
+		let (send, recv) = mpsc::channel();
+		let wake = Wake::new(events.create_proxy());
+		let fonts = match self.fonts.take() {
+			Some(f) => f,
+			None => Fonts::system()?,
+		};
+		let mut runner = Runner {
+			sample,
+			desktop: self,
+			hook,
+			send,
+			recv,
+			wake,
+			fonts,
+			clip: SystemClipboard::default(),
+			error: None,
+			resumed: false,
+		};
+		events.run_app(&mut runner)?;
+		if let Some(e) = runner.error {
+			return Err(e);
+		}
+		Ok(runner.desktop.model)
+	}
+}
+struct Runner<S, K, M, F> {
+	sample: SampleFn<S, K, M>,
+	desktop: Desktop<S, K>,
+	hook: F,
+	send: mpsc::Sender<(Address<K>, M)>,
+	recv: mpsc::Receiver<(Address<K>, M)>,
+	wake: Wake,
+	fonts: Fonts,
+	clip: SystemClipboard,
+	error: Option<Box<dyn std::error::Error>>,
+	resumed: bool,
+}
+
+impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, Signal<K, M>, ReplyTo<K, M>) -> Result<Effect<K>>>
+	Runner<S, K, M, F>
+{
+	fn drive(&mut self, events: &ActiveEventLoop, i: usize, event: Option<WindowEvent>) -> Result<()> {
+		if let Some(ev) = event.as_ref()
+			&& let Some(consume) = self.desktop.route_dock(i, ev)
+		{
+			self.reconcile(events)?;
+			for win in &mut self.desktop.windows {
+				if win.visible {
+					win.arrange(&self.desktop.model)?
+				}
+			}
+			if consume {
+				return Ok(());
+			}
+		}
+		let w = &mut self.desktop.windows[i];
+		let model = &self.desktop.model;
+		if w.layers.layout.is_none() || matches!(event, Some(WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. })) {
+			w.arrange(model)?;
+		}
+		let mouse = matches!(event, Some(WindowEvent::MouseInput { .. }));
+		if let Some((id, bounds)) = w.scrubbing
+			&& let Some(h) = w.pages[w.index()].handles.iter().find(|h| h.id == id)
+		{
+			let escape = matches!(&event,Some(WindowEvent::KeyboardInput{event,..}) if event.state.is_pressed()&&event.logical_key==Key::Named(NamedKey::Escape));
+			let release = matches!(
+				event,
+				Some(WindowEvent::MouseInput {
+					button: MouseButton::Left,
+					state: ElementState::Released,
+					..
+				})
+			);
+			if escape
+				|| release
+				|| matches!(
+					event,
+					Some(
+						WindowEvent::CursorLeft { .. }
+							| WindowEvent::Focused(false)
+							| WindowEvent::Occluded(true)
+							| WindowEvent::Resized(_)
+							| WindowEvent::ScaleFactorChanged { .. }
+					)
+				) {
+				w.scrubbing = None;
+				if release && let Some((x, y)) = w.pointer.at {
+					let sample = Scrub {
+						bounds,
+						x,
+						y,
+						pressed: false,
+					};
+					if (h.preview)(model, w.layers.viewport, sample).is_some() {
+						(h.commit)(&mut self.desktop.model, sample);
+						self.reconcile(events)?;
+						for o in &mut self.desktop.windows {
+							if o.visible {
+								o.arrange(&self.desktop.model)?
+							}
+						}
+						return Ok(());
+					}
+				}
+				w.arrange(model)?;
+				if escape || release {
+					return Ok(());
+				}
+			}
+		}
+		if !mouse && let Some(e) = &event {
+			w.pointer(model, e);
+		}
+		let j = w.index();
+		let page = &mut w.pages[j];
+		#[cfg(feature = "live")]
+		if let (Some(e), Some(layout)) = (&event, &w.layers.layout)
+			&& page
+				.panes
+				.picking(e, layout, w.pointer.at, |l, x, y| page.probe?(model, (w.id, page.id), l, x, y))
+		{
+			return Ok(());
+		}
+		if let (Some(e), Some(layout)) = (&event, &w.layers.layout)
+			&& page.input.is_some()
+		{
+			let blocked = page.view_blocked() || w.scrubbing.is_some() || w.layers.press.is_some();
+			let route = page.input.as_mut().unwrap();
+			let focused = w.output.as_ref().is_some_and(|o| o.window.has_focus());
+			let was = route.focused();
+			let mods = w.host.router.modifiers();
+			let (consume, changed) = if !blocked
+				&& focused
+				&& matches!(e,WindowEvent::KeyboardInput{event:k,is_synthetic:false,..} if k.state.is_pressed() && k.logical_key==Key::Named(NamedKey::Tab))
+				&& (mods - winit::keyboard::ModifiersState::SHIFT).is_empty()
+			{
+				let reverse = mods.shift_key();
+				route.tab(&mut self.desktop.model, layout, reverse, page.panes.view_edge(&page.form, reverse))
+			} else {
+				route.dispatch(&mut self.desktop.model, layout, w.pointer.at, e, focused, blocked)
+			};
+			if was != route.focused() {
+				page.panes.resume(&mut page.form, focused && !route.focused());
+				if let Some(output) = &w.output {
+					w.host.sync_ime(&page.form, &output.window);
+					page.panes.sync(&output.window)
+				}
+				w.redraw()
+			}
+			if changed {
+				w.arrange(&self.desktop.model)?;
+			}
+			if consume {
+				return Ok(());
+			}
+		}
+		let model = &self.desktop.model;
+		let page = &mut w.pages[j];
+		if !page.scrubs.is_empty()
+			&& let Some(l) = &w.layers.layout
+			&& let Some((x, y)) = w.pointer.at
+		{
+			match &event {
+				Some(WindowEvent::MouseInput {
+					button: MouseButton::Left,
+					state: ElementState::Pressed,
+					..
+				}) if w.output.as_ref().is_some_and(|o| o.window.has_focus()) && !page.form.composing() && !page.panes.composing() => {
+					w.scrubbing = l
+						.top(x, y)
+						.filter(|v| page.scrubs.iter().any(|(id, _)| *id == v.id))
+						.map(|v| (v.id, v.visible()));
+				}
+				Some(WindowEvent::MouseInput {
+					button: MouseButton::Left,
+					state: ElementState::Released,
+					..
+				}) if w.scrubbing.take().is_some() => return Ok(()),
+				_ => {}
+			}
+			if let Some((id, b)) = w.scrubbing
+				&& matches!(
+					event,
+					Some(
+						WindowEvent::CursorMoved { .. }
+							| WindowEvent::MouseInput {
+								button: MouseButton::Left,
+								..
+							}
+					)
+				) {
+				if b.contains(x, y) && l.top(x, y).is_none_or(|v| v.id != id) {
+					return Ok(());
+				}
+				if let Some((_, change)) = page.scrubs.iter().find(|(k, _)| *k == id) {
+					let sample = Scrub {
+						bounds: b,
+						x,
+						y,
+						pressed: mouse,
+					};
+					match change {
+						Tracker::Plain(f) => f(&mut self.desktop.model, sample),
+						Tracker::Keyed => {
+							if let Some(message) = (self.sample)(&mut self.desktop.model, (w.id, page.id), id, sample) {
+								return self.react(events, i, Signal::Message(message));
+							}
+						}
+					}
+					for w in &mut self.desktop.windows {
+						if w.visible {
+							w.arrange(&self.desktop.model)?
+						}
+					}
+					return Ok(());
+				}
+			}
+		}
+		if let (Some(e), Some(o), Some(layout)) = (&event, &w.output, &mut w.layers.layout)
+			&& !page.panes.is_empty()
+		{
+			let result = page.panes.route(
+				panes::Input {
+					root: &mut page.form,
+					host: &mut w.host,
+					window: &o.window,
+					clip: &mut self.clip,
+					fonts: &mut self.fonts,
+					at: w.pointer.at,
+					layout,
+					cache: &mut w.layers.cache,
+				},
+				e,
+			)?;
+			if let Some(out) = result {
+				if !matches!(out, Outcome::Forward | Outcome::Consumed) {
+					self.react(events, i, Signal::Input(out))?
+				} else if matches!(out, Outcome::Forward)
+					&& matches!(e,WindowEvent::KeyboardInput{event,is_synthetic:false,..} if event.logical_key==Key::Named(NamedKey::Escape)&&event.state.is_pressed()&&!event.repeat)
+				{
+					self.react(events, i, Signal::Escape)?
+				}
+				return Ok(());
+			}
+		}
+		// Determine the root action only after resolving the pressed pane.
+		let clicked = if mouse {
+			event.as_ref().and_then(|e| w.pointer(model, e))
+		} else {
+			None
+		};
+		let mut signal = (event.is_none() && !w.notified).then_some(Signal::Opened);
+		let page = &mut w.pages[j];
+		let draw = |f: &Form<K>, b: Bounds, c: &mut Canvas<'_>| (page.side.as_ref().unwrap().draw)(model, f, b, c);
+		let mut draw_layer = |v: Layer<K>, c: &mut Canvas<'_>| {
+			if page.panes.paint(v, c)? {
+				return Ok(());
+			}
+			match &page.composition.as_ref().unwrap().renderer {
+				layers::Renderer::Captured(_, f) => f(model, v, c),
+				layers::Renderer::Plain(_, f) => f(model, v, c),
+				layers::Renderer::Scoped(_, f) => f(model, (w.id, page.id), v, c),
+			}
+		};
+		let mut driver = App {
+			mount: page.composition.as_ref().map(|comp| layers::Mount {
+				height: comp.height,
+				state: &mut w.layers,
+				draw: &mut draw_layer,
+			}),
+			router: &mut w.host,
+			options: &w.options,
+			form: &mut page.form,
+			fonts: &mut self.fonts,
+			clip: &mut self.clip,
+			output: w.output.take(),
+			pending: self.wake.pending.clone(),
+			front: self.wake.front.clone(),
+			dirty: w.dirty,
+			occluded: w.occluded,
+			error: None,
+			placement: PlacementTracker::default(),
+			placement_exit: None,
+			finished: Finished {
+				value: None,
+				frames: w.frames,
+				placement: None,
+			},
+			side: page.side.as_ref().map(|p| (p.width, p.height, &draw as &PaintSide<'_, K>)),
+			hook: |f: &mut Form<K>, _: &mut Host<K>, e: Event<'_, K>| -> Response<()> {
+				match e {
+					Event::Input(out) => signal = Some(Signal::Input(out)),
+					Event::CloseRequested => signal = Some(Signal::CloseRequested),
+					Event::Shortcut(k, m) if m.is_empty() && k.logical_key == Key::Named(NamedKey::Escape) => signal = Some(Signal::Escape),
+					Event::Rejected(_) => {
+						f.notice(Severity::Error, "Input rejected");
+						return Response::Redraw;
+					}
+					_ => (),
+				}
+				Response::Keep
+			},
+		};
+		if let Some(event) = event {
+			driver.dispatch(events, event)?
+		} else {
+			driver.open(events)?;
+			w.notified = true;
+			if w.passive {
+				let window = &driver.output.as_ref().unwrap().window;
+				window.set_cursor_hittest(false)?;
+				window.set_visible(true)
+			}
+		}
+		w.dirty = driver.dirty;
+		w.occluded = driver.occluded;
+		w.frames = driver.finished.frames;
+		w.output = driver.output;
+		if let Some(o) = &w.output {
+			page.panes.sync(&o.window);
+		}
+		if let Some(id) = clicked {
+			signal = Some(Signal::Input(page.activate_layer(id)));
+			w.layers.cache.invalidate_form();
+			w.dirty = true;
+			if let Some(o) = &w.output {
+				o.window.request_redraw()
+			}
+		}
+		if let Some(s) = signal {
+			self.react(events, i, s)?
+		}
+		Ok(())
+	}
+	fn react(&mut self, events: &ActiveEventLoop, i: usize, s: Signal<K, M>) -> Result<()> {
+		let w = &mut self.desktop.windows[i];
+		let reply = ReplyTo {
+			pane: if matches!(s, Signal::Input(_)) {
+				w.pages[w.index()].panes.id()
+			} else {
+				None
+			},
+			address: w.address(),
+			send: self.send.clone(),
+			wake: self.wake.clone(),
+		};
+		let j = w.index();
+		let p = &mut w.pages[j];
+		let link = match &s {
+			Signal::Input(Outcome::Activate(k)) => p.links.iter().find(|l| l.0 == *k).map(|l| l.1),
+			_ => None,
+		};
+		let effect = match link {
+			Some(e) => e,
+			None => (self.hook)(&mut self.desktop, i, s, reply)?,
+		};
+		let w = &mut self.desktop.windows[i];
+		if !matches!(effect, Effect::Keep | Effect::Changed | Effect::Redraw)
+			&& let Some(input) = &mut w.pages[j].input
+		{
+			input.reset(&mut self.desktop.model);
+		}
+		match effect {
+			Effect::Keep => (),
+			Effect::Changed => {
+				self.reconcile(events)?;
+				for w in &mut self.desktop.windows {
+					if w.visible {
+						w.arrange(&self.desktop.model)?;
+					}
+				}
+			}
+			Effect::Redraw => {
+				self.reconcile(events)?;
+				for w in &mut self.desktop.windows {
+					if w.visible {
+						w.arrange(&self.desktop.model)?;
+						w.redraw()
+					}
+				}
+			}
+			Effect::Refresh => {
+				self.reconcile(events)?;
+				for w in &mut self.desktop.windows {
+					for p in &mut w.pages {
+						p.refresh(&self.desktop.model)?
+					}
+					w.invalidate()
+				}
+			}
+			Effect::Join | Effect::Detach => {
+				let join = matches!(effect, Effect::Join);
+				if self.desktop.transfer_screen(i, join) && !join && self.resumed {
+					self.drive(events, i, None)?
+				}
+				for w in &mut self.desktop.windows {
+					if w.visible {
+						w.arrange(&self.desktop.model)?
+					}
+				}
+			}
+			Effect::Push(k) => w.navigate(&self.desktop.model, Some(k))?,
+			Effect::Back => w.navigate(&self.desktop.model, None)?,
+			Effect::Open(k) => {
+				let index = self
+					.desktop
+					.windows
+					.iter()
+					.position(|w| w.id == k)
+					.ok_or_else(|| format!("unknown window {k:?}"))?;
+				let child = &mut self.desktop.windows[index];
+				if child.satellite.is_some() {
+					return Err("open a satellite via its model".into());
+				}
+				if !child.visible {
+					let j = child.index();
+					child.pages[j].enter(&self.desktop.model, child.options.style)?;
+					child.visible = true;
+					if self.resumed {
+						self.drive(events, index, None)?
+					}
+				} else if child.output.is_none() && !child.joined && self.resumed {
+					self.drive(events, index, None)?
+				} else if !child.passive
+					&& let Some(o) = &child.output
+				{
+					o.window.focus_window()
+				}
+			}
+			Effect::Close if i == 0 => events.exit(),
+			Effect::Dismiss(_) | Effect::Close => {
+				let idx = if let Effect::Dismiss(k) = effect {
+					self.desktop.windows.iter().position(|o| o.id == k).ok_or("unknown child")?
+				} else {
+					i
+				};
+				if self.desktop.windows[idx].joined && !self.desktop.transfer_screen(idx, false) {
+					return Ok(());
+				}
+				let w = &mut self.desktop.windows[i];
+				let target = if let Effect::Dismiss(k) = effect {
+					self.desktop.windows[1..]
+						.iter_mut()
+						.find(|o| o.id == k)
+						.ok_or_else(|| format!("unknown child {k:?}"))?
+				} else {
+					w
+				};
+				if target.satellite.is_some() {
+					target.forget(&mut self.desktop.model);
+					self.reconcile(events)?
+				} else if target.visible {
+					target.retire()?;
+				}
+				for other in &mut self.desktop.windows {
+					if other.visible {
+						other.redraw()
+					}
+				}
+			}
+			Effect::Quit => events.exit(),
+		}
+		Ok(())
+	}
+	fn fail(&mut self, e: &ActiveEventLoop, err: Box<dyn std::error::Error>) {
+		self.error = Some(err);
+		e.exit()
+	}
+}
+impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, Signal<K, M>, ReplyTo<K, M>) -> Result<Effect<K>>>
+	ApplicationHandler for Runner<S, K, M, F>
+{
+	fn resumed(&mut self, e: &ActiveEventLoop) {
+		self.resumed = true;
+		if let Err(err) = self.reconcile(e) {
+			self.fail(e, err);
+			return;
+		}
+		for i in 0..self.desktop.windows.len() {
+			let w = &self.desktop.windows[i];
+			if w.visible
+				&& !(i == 0 && self.desktop.windows.iter().any(|c| c.joined))
+				&& w.output.is_none()
+				&& let Err(err) = self.drive(e, i, None)
+			{
+				self.fail(e, err);
+				return;
+			}
+		}
+	}
+	fn suspended(&mut self, _: &ActiveEventLoop) {
+		self.resumed = false;
+		for w in &mut self.desktop.windows {
+			if w.visible {
+				w.hide();
+				w.visible = true
+			}
+		}
+	}
+	fn user_event(&mut self, e: &ActiveEventLoop, _: ()) {
+		self.wake.pending.swap(false, Ordering::AcqRel);
+		if self.wake.take_front()
+			&& let Some(w) = self.desktop.windows.iter_mut().find(|w| w.output.is_some())
+			&& let Some(out) = &w.output
+		{
+			out.window.set_minimized(false);
+			out.window.set_visible(true);
+			out.window.focus_window();
+			w.dirty = true;
+		}
+		for _ in 0..64 {
+			let Ok((addr, msg)) = self.recv.try_recv() else { return };
+			if let Some(i) = self.desktop.target(addr)
+				&& let Err(err) = self.react(e, i, Signal::Message(msg))
+			{
+				self.fail(e, err);
+				return;
+			}
+			if e.exiting() {
+				return;
+			}
+		}
+		self.wake.wake();
+	}
+	fn window_event(&mut self, e: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+		if e.exiting() {
+			return;
+		}
+		let Some(i) = self
+			.desktop
+			.windows
+			.iter()
+			.position(|w| w.output.as_ref().is_some_and(|o| o.window.id() == id))
+		else {
+			return;
+		};
+		if matches!(
+			event,
+			WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+		) {
+			self.desktop.windows[i].remember(&mut self.desktop.model);
+		}
+		if matches!(event, WindowEvent::Destroyed) {
+			let w = &mut self.desktop.windows[i];
+			if w.satellite.is_some() {
+				w.forget(&mut self.desktop.model);
+				if let Err(err) = self.reconcile(e) {
+					self.fail(e, err)
+				}
+				return;
+			}
+			if let Err(err) = w.retire() {
+				self.fail(e, err);
+				return;
+			}
+			if i == 0 {
+				e.exit()
+			}
+			return;
+		}
+		if let Err(err) = self.drive(e, i, Some(event)) {
+			self.fail(e, err)
+		}
+	}
+	#[cfg(feature = "data")]
+	fn about_to_wait(&mut self, e: &ActiveEventLoop) {
+		let mut next = None;
+		for w in &mut self.desktop.windows {
+			if !w.visible || w.occluded {
+				continue;
+			}
+			let i = w.index();
+			if w.host.scroll_drag(&mut w.pages[i].form) {
+				w.redraw()
+			}
+			if let Some(t) = w.host.router.scroll_deadline() {
+				next = Some(next.map_or(t, |v: std::time::Instant| v.min(t)))
+			}
+		}
+		e.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	#[test]
+	fn tab_commands_never_override_controls() {
+		let mut f = Form::new([unuit_ui::Control::button(2u32)]).unwrap();
+		f.set_enabled(2, false);
+		let mut p = Page::<(), u32>::new(1, f).tab_actions([2, 3]);
+		assert!(matches!(p.activate_layer(3), Outcome::Activate(3)));
+		assert!(matches!(p.activate_layer(2), Outcome::Consumed));
+		assert!(matches!(p.activate_layer(4), Outcome::Consumed));
+	}
+
+	use super::*;
+	use unuit_ui::{Control, Input, Key};
+	fn page(id: u32) -> Page<u32, u32> {
+		Page::new(id, Form::new([Input::new(1, "Name").history(8).build()]).unwrap())
+	}
+	fn window(id: u32) -> WindowSpec<u32, u32> {
+		WindowSpec::new(id, Options::new("Example", 320), page(1))
+	}
+	#[test]
+	fn scoped_panes_follow_revision_and_reject_duplicate_ids() {
+		let mut p = page(1).compose(200., |_, b| Layout::new(b, 0, []), |_, _, _| Ok(())).scoped_panes(
+			|s| *s as u64,
+			|s| {
+				let build = || (*s, Form::new([Control::button(9)]).unwrap());
+				if *s == 3 { vec![build(), build()] } else { vec![build()] }
+			},
+		);
+		p.enter(&1, PanelStyle::default()).unwrap();
+		assert!(p.panes.contains(1));
+		p.enter(&2, PanelStyle::default()).unwrap();
+		assert!(p.panes.contains(2) && !p.panes.contains(1));
+		assert!(p.enter(&3, PanelStyle::default()).is_err());
+		assert!(p.panes.contains(2));
+	}
+	#[test]
+	fn no_cross_delivery_after_close_or_suspend() {
+		let mut d = Desktop::new(0, window(10)).window(window(11));
+		d.prepare().unwrap();
+		let addr = d.windows[1].address();
+		assert_eq!(d.target(addr), None);
+		d.windows[1].visible = true;
+		assert_eq!(d.target(addr), Some(1));
+		d.windows[1].hide();
+		d.windows[1].visible = true;
+		assert_eq!(d.target(addr), Some(1));
+		d.windows[1].retire().unwrap();
+		d.windows[1].visible = true;
+		assert_eq!(d.target(addr), None);
+		assert_eq!(d.target(d.windows[1].address()), Some(1));
+	}
+	#[test]
+	fn reject_ambiguous_graph() {
+		assert!(Desktop::new(0, window(10)).window(window(10)).prepare().is_err());
+		assert!(Desktop::new(0, window(10).page(page(1))).prepare().is_err());
+		assert!(Desktop::new(0, window(10).page(page(2).on(4, Effect::Push(3)))).prepare().is_err());
+		assert!(
+			Desktop::new(0, window(10).page(page(2).on(4, Effect::Dismiss(10))))
+				.prepare()
+				.is_err()
+		);
+	}
+	#[test]
+	fn back_restores_focus_and_scoped_history() {
+		let mut w = window(10).page(page(2).scoped(|m| Some(*m), |_| page(2).form));
+		let f = &mut w.pages[0].form;
+		f.focus_on(1);
+		f.field_mut(1).unwrap().insert("検索").unwrap();
+		w.navigate(&5, Some(2)).unwrap();
+		w.pages[1].form.field_mut(1).unwrap().insert("note").unwrap();
+		w.navigate(&5, None).unwrap();
+		assert_eq!(w.pages[0].form.focus(), Some(1));
+		assert_eq!(w.pages[0].form.field(1).unwrap().value(), "検索");
+		w.navigate(&5, Some(2)).unwrap();
+		assert!(w.pages[1].form.field(1).unwrap().can_undo());
+		w.navigate(&6, Some(1)).unwrap();
+		assert_eq!(w.path, vec![0]);
+		w.navigate(&6, Some(2)).unwrap();
+		assert_eq!(w.pages[1].form.field(1).unwrap().value(), "");
+	}
+	#[test]
+	fn refresh_preserves_candidate_and_cancels_capture() {
+		let c = Control::list(1, [Choice::new(10, "old")], Some(10), 3).unwrap();
+		let mut p = Page::new(1, Form::new([c]).unwrap()).rows(1, |n, _| (*n..15).map(|i| Choice::new(i, "same")).collect());
+		p.refresh(&10).unwrap();
+		p.form.focus_on(1);
+		p.form.key(Key::Down, false, false);
+		let mut w = WindowSpec::new(1, Options::new("Example", 320), p);
+		w.pointer.button(true, Some(5));
+		w.pages[0].refresh(&9).unwrap();
+		w.invalidate();
+		assert_eq!(w.pointer.button(false, Some(5)), None);
+		let f = &w.pages[0].form;
+		assert_eq!(f.selected(1), Some(10));
+		assert_eq!(f.candidate(1), Some(11));
+		w.pages[0].refresh(&11).unwrap();
+		assert_eq!(w.pages[0].form.selected(1), None);
+	}
+}

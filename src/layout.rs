@@ -304,3 +304,43 @@ fn feedback_does_not_steal_pointer_targets() {
 	));
 	assert!(area.field_row(Feedback::Below(f32::NAN), 0., 0., 0., 0.).is_err());
 }
+
+/// Narrow-width behavior of an otherwise horizontal split, in logical units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitRule {
+	Horizontal,
+	Stack(u16),
+	Fold(u16),
+}
+impl SplitRule {
+	pub fn parse(s: &str) -> Option<Self> {
+		if s == "split-x" {
+			return Some(Self::Horizontal);
+		}
+		let (kind, v) = s.split_once(':')?;
+		let width = v.parse::<u16>().ok().filter(|w| *w >= 120)?;
+		match kind {
+			"stack" => Some(Self::Stack(width)),
+			"fold" => Some(Self::Fold(width)),
+			_ => None,
+		}
+	}
+	pub fn stacked(self, width: f32) -> bool {
+		matches!(self, Self::Stack(at) if width < f32::from(at))
+	}
+	pub fn folded(self, width: f32) -> bool {
+		matches!(self, Self::Fold(at) if width < f32::from(at))
+	}
+}
+#[test]
+fn split_rule_parse_and_thresholds() {
+	assert_eq!(SplitRule::parse("split-x"), Some(SplitRule::Horizontal));
+	assert_eq!(SplitRule::parse("stack:640"), Some(SplitRule::Stack(640)));
+	assert_eq!(SplitRule::parse("fold:480"), Some(SplitRule::Fold(480)));
+	assert_eq!(SplitRule::parse("stack:100"), None);
+	assert_eq!(SplitRule::parse("unknown:400"), None);
+	assert!(SplitRule::Stack(640).stacked(639.9));
+	assert!(!SplitRule::Stack(640).stacked(640.0));
+	assert!(SplitRule::Fold(480).folded(479.0));
+	assert!(!SplitRule::Horizontal.stacked(100.0));
+}

@@ -1,6 +1,6 @@
 [package]
 name = "unuit-fontconfig"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/usagi/un-uit"
@@ -8,3 +8,5 @@ description = "Optional Linux Fontconfig resolver for UNUIT"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 yeslogic-fontconfig-sys = { version = "6.0.2", features = ["dlopen"] }
+
+[lints]

@@ -9,9 +9,11 @@ pub enum ButtonState {
 	Hover,
 	Pressed,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
 	Neutral,
+	/// Initial or unchecked state; visually distinct from confirmed [`Tone::Good`].
+	Unverified,
 	Good,
 	Working,
 	Warning,
@@ -19,7 +21,7 @@ pub enum Tone {
 impl Tone {
 	pub const fn color(self, p: &Palette) -> u32 {
 		match self {
-			Self::Neutral => p.muted,
+			Self::Neutral | Self::Unverified => p.muted,
 			Self::Good => p.success,
 			Self::Working => p.working,
 			Self::Warning => p.warning,
@@ -197,5 +199,7 @@ fn draw_commands() {
 	sink.slider(b, "x", "1", 2., true);
 	sink.status(b, "OK", Tone::Good);
 	assert_eq!(count, 2 + 3 + 8 + 2);
+	assert_eq!(Tone::Unverified.color(&DARK), DARK.muted);
+	assert_ne!(Tone::Unverified.color(&DARK), Tone::Good.color(&DARK));
 	assert_eq!(ButtonState::resolve(false, true, true), ButtonState::Disabled);
 }

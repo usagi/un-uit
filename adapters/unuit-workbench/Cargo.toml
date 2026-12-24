@@ -1,0 +1,23 @@
+[package]
+name = "unuit-workbench"
+version = "2.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/usagi/un-uit"
+description = "Visual layout documents, geometry capture, vector pictures, and Rust code generation for UNUIT Workbench"
+
+[features]
+default = []
+data = []
+repeat = []
+live = []
+canvas = ["dep:unuit-canvas", "dep:ab_glyph"]
+system-fonts = ["canvas", "unuit-canvas/system-fonts"]
+
+[dependencies]
+unuit = { version = "2.0.0", path = "../..", default-features = false, features = ["layout"] }
+unuit-line = { version = "2.0.0", path = "../unuit-line", features = ["edit"] }
+unuit-canvas = { version = "2.0.0", path = "../unuit-canvas", optional = true, default-features = false }
+ab_glyph = { version = "0.2.33", optional = true }
+
+[lints]

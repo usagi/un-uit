@@ -10,6 +10,6 @@ pub mod software;
 
 pub use controller::{ConnectCheck, FlowCommand, FlowController, PendingWire, WireRouting};
 pub use model::{
-	EdgeStyle, FlowEdge, FlowGroup, FlowNode, FlowPort, FlowScene, NodeButtonKind, NodeKind, PortKind, PortSide,
-	Viewport, estimate_node_size, parse_hex_color, port_world_pos,
+	EdgeStyle, FlowEdge, FlowGroup, FlowNode, FlowPort, FlowScene, NodeButtonKind, NodeKind, PortKind, PortSide, Viewport,
+	estimate_node_size, parse_hex_color, port_world_pos,
 };
