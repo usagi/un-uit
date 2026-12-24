@@ -19,6 +19,7 @@
 //! | Declarative forms & standard rendering | `forms` | `Form`, `Input`, `Action`, `MountedForm`, `commands`, `jobs` |
 //! | Master-Detail 2-pane split (responsive stack) | `forms` | `Form::split`, `SplitRule` |
 //! | Equal-height table / grid + row context menu | `data` | `Grid`, `GridEvent::Menu` |
+//! | Connected folder-tab sheet geometry / painter | `forms` / `expressive` | `tab_sheet::TabSheetLayout`, `tab_sheet::paint_frame` |
 //! | 3-state secret input (`Keep` / `Replace` / `Delete`) | `secret` | `SecretEdit`, `Field::is_secret` |
 //! | Event routing, dialogs, shortcuts, palette, settings | `routing` | `routing::Router`, `dialog::DialogHost`, `settings`, `commands::Catalog` |
 //! | State-retaining workspace tabs, menu bar & bindings | `workspace` | `workspace::Workspace`, `binding` |
@@ -66,6 +67,8 @@ pub mod settings;
 pub mod software;
 #[cfg(feature = "forms")]
 pub mod standard;
+#[cfg(feature = "forms")]
+pub mod tab_sheet;
 #[cfg(feature = "workspace")]
 pub mod workspace;
 pub use clipboard::*;

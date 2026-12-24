@@ -1,7 +1,8 @@
 //! Optional zero-dependency expressive primitives for [`Canvas`] (feature: `expressive`).
 //!
 //! Enables asymmetric rounded rectangles, elliptical radial gradients, single-blend
-//! alpha-interpolated polylines, and deterministic anti-aliased polygon fills without
+//! alpha-interpolated polylines, additive optical glow (`polyline_additive`,
+//! `glow_disc_additive`), and deterministic anti-aliased polygon fills without
 //! adding code or dependencies to Tier 0/1 `software` or `native` builds.
 use super::{Canvas, blend};
 use unuit::{Bounds, area};
@@ -89,6 +90,18 @@ fn inside_even_odd(points: &[[f32; 2]], px: f32, py: f32) -> bool {
 		j = i;
 	}
 	inside
+}
+
+/// Saturating additive RGB blend weighted by `weight` clamped to `[0, 2]`.
+fn blend_add(dst: u32, fg: u32, weight: f32) -> u32 {
+	let w = weight.clamp(0., 2.);
+	let dr = (dst >> 16) & 255;
+	let dg = (dst >> 8) & 255;
+	let db = dst & 255;
+	let nr = (dr + (((fg >> 16) & 255) as f32 * w).round() as u32).min(255);
+	let ng = (dg + (((fg >> 8) & 255) as f32 * w).round() as u32).min(255);
+	let nb = (db + ((fg & 255) as f32 * w).round() as u32).min(255);
+	(nr << 16) | (ng << 8) | nb
 }
 
 impl Canvas<'_> {
@@ -375,6 +388,100 @@ impl Canvas<'_> {
 		}
 	}
 
+	/// Single-pass additive optical polyline with per-vertex color and alpha interpolation.
+	/// Evaluates the nearest segment per pixel with quadratic falloff (`f²`) and saturating
+	/// addition (`intensity` scaled weights clamped to `[0, 2]`) so joints never double-brighten.
+	pub fn polyline_additive(&mut self, points: &[PolyPoint], radius: f32, intensity: f32, closed: bool) {
+		if points.len() < 2 || !radius.is_finite() || radius <= 0. || !intensity.is_finite() || intensity <= 0. {
+			return;
+		}
+		if points.iter().any(|p| ![p.x, p.y, p.alpha].iter().all(|v| v.is_finite())) {
+			return;
+		}
+		let pad = radius + 1. / self.scale;
+		let mut min_x = f32::INFINITY;
+		let mut min_y = f32::INFINITY;
+		let mut max_x = f32::NEG_INFINITY;
+		let mut max_y = f32::NEG_INFINITY;
+		for pt in points {
+			min_x = min_x.min(pt.x);
+			min_y = min_y.min(pt.y);
+			max_x = max_x.max(pt.x);
+			max_y = max_y.max(pt.y);
+		}
+		let bounds = area(min_x - pad, min_y - pad, (max_x - min_x) + pad * 2., (max_y - min_y) + pad * 2.);
+		let [l, t, r, bottom] = self.clip(bounds);
+		if l >= r || t >= bottom {
+			return;
+		}
+		let seg_count = if closed { points.len() } else { points.len() - 1 };
+		let inv_scale = 1. / self.scale;
+		let inv_r = 1. / radius;
+		for y in t..bottom {
+			let py = (y as f32 + 0.5) * inv_scale;
+			for x in l..r {
+				let px = (x as f32 + 0.5) * inv_scale;
+				let mut best_d = radius;
+				let mut best_seg = None;
+				for i in 0..seg_count {
+					let a = points[i];
+					let b = points[(i + 1) % points.len()];
+					let (d, u) = segment_dist_param(px, py, a.x, a.y, b.x, b.y);
+					if d < best_d {
+						best_d = d;
+						best_seg = Some((a, b, u));
+					}
+				}
+				if let Some((a, b, u)) = best_seg {
+					let f = (1. - best_d * inv_r).clamp(0., 1.);
+					let aa = a.alpha.clamp(0., 1.);
+					let ba = b.alpha.clamp(0., 1.);
+					let weight = f * f * (aa + (ba - aa) * u) * intensity;
+					if weight > 0. {
+						let cr = (((a.color >> 16) & 255) as f32 + (((b.color >> 16) & 255) as f32 - ((a.color >> 16) & 255) as f32) * u)
+							.round()
+							.clamp(0., 255.) as u32;
+						let cg = (((a.color >> 8) & 255) as f32 + (((b.color >> 8) & 255) as f32 - ((a.color >> 8) & 255) as f32) * u)
+							.round()
+							.clamp(0., 255.) as u32;
+						let cb = ((a.color & 255) as f32 + ((b.color & 255) as f32 - (a.color & 255) as f32) * u)
+							.round()
+							.clamp(0., 255.) as u32;
+						let p = &mut self.pixels[y * self.width + x];
+						*p = blend_add(*p, (cr << 16) | (cg << 8) | cb, weight);
+					}
+				}
+			}
+		}
+	}
+
+	/// Smooth quadratic additive glow disc centered at `(cx, cy)`, clipped to the active scissor.
+	pub fn glow_disc_additive(&mut self, cx: f32, cy: f32, radius: f32, color: u32, intensity: f32) {
+		if ![cx, cy, radius, intensity].iter().all(|v| v.is_finite()) || radius <= 0. || intensity <= 0. {
+			return;
+		}
+		let outer = area(cx - radius, cy - radius, radius * 2., radius * 2.);
+		let [l, t, r, bottom] = self.clip(outer);
+		if l >= r || t >= bottom {
+			return;
+		}
+		let c = color & 0xffffff;
+		let inv_scale = 1. / self.scale;
+		let inv_r = 1. / radius;
+		for y in t..bottom {
+			let dy = (y as f32 + 0.5) * inv_scale - cy;
+			for x in l..r {
+				let dx = (x as f32 + 0.5) * inv_scale - cx;
+				let d = dx.hypot(dy);
+				if d < radius {
+					let f = 1. - d * inv_r;
+					let p = &mut self.pixels[y * self.width + x];
+					*p = blend_add(*p, c, f * f * intensity);
+				}
+			}
+		}
+	}
+
 	/// Filled polygon using deterministic even-odd coverage with 4×4 supersampled anti-aliasing.
 	pub fn polygon_alpha(&mut self, points: &[[f32; 2]], color: u32, alpha: f32) {
 		let a_base = alpha.clamp(0., 1.);
@@ -644,5 +751,154 @@ mod tests {
 			}
 		}
 		assert_eq!(partial[15 * 30 + 5], 0x101020, "outside scissor stays untouched");
+	}
+
+	#[test]
+	fn polyline_additive_prevents_joint_double_brightening_and_matches_partial_repaint() {
+		let pts = [
+			PolyPoint {
+				x: 6.,
+				y: 16.,
+				color: 0x4080ff,
+				alpha: 0.7,
+			},
+			PolyPoint {
+				x: 16.,
+				y: 16.,
+				color: 0x4080ff,
+				alpha: 0.7,
+			},
+			PolyPoint {
+				x: 16.,
+				y: 26.,
+				color: 0x4080ff,
+				alpha: 0.7,
+			},
+		];
+		let mut out = vec![0x080c14; 32 * 32];
+		let mut fonts = empty_fonts();
+		{
+			let mut c = Canvas::new(&mut out, 32, 1., &mut fonts).unwrap();
+			c.polyline_additive(&pts, 4., 1., false);
+			// Pixel centers are at (x + 0.5, y + 0.5), so evaluate offset samples equally:
+			// compare joint-adjacent (15, 16) vs interior (10, 16) — both sit 0.5px off the centerline.
+			let mid = c.pixels[16 * 32 + 10];
+			let joint = c.pixels[16 * 32 + 15];
+			assert_eq!(joint, mid, "joint must not double-brighten relative to segment interior");
+			assert!(mid > 0x080c14, "additive stroke must brighten dark background");
+			// Closed polyline illuminates closing edge between start and end.
+			c.fill_bg(0x080c14);
+			c.polyline_additive(
+				&[
+					PolyPoint {
+						x: 6.,
+						y: 6.,
+						color: 0x00ff80,
+						alpha: 1.,
+					},
+					PolyPoint {
+						x: 26.,
+						y: 6.,
+						color: 0x00ff80,
+						alpha: 1.,
+					},
+					PolyPoint {
+						x: 16.,
+						y: 26.,
+						color: 0x00ff80,
+						alpha: 1.,
+					},
+				],
+				3.,
+				1.,
+				true,
+			);
+			assert!(((c.pixels[16 * 32 + 11] >> 8) & 255) > 0x0c);
+			// Invalid inputs are no-ops.
+			c.fill_bg(0x080c14);
+			c.polyline_additive(&pts[..1], 4., 1., false);
+			c.polyline_additive(&pts, 0., 1., false);
+			c.polyline_additive(&pts, 4., -1., false);
+			c.polyline_additive(&pts, 4., f32::NAN, false);
+			assert_eq!(c.pixels[16 * 32 + 10], 0x080c14);
+		}
+		for scale in [1.0_f32, 1.25, 1.5, 2.] {
+			let w = (32. * scale).ceil() as usize;
+			let h = (32. * scale).ceil() as usize;
+			let mut full = vec![0x080c14; w * h];
+			let mut partial = full.clone();
+			Canvas::new(&mut full, w, scale, &mut fonts)
+				.unwrap()
+				.polyline_additive(&pts, 4., 1.2, false);
+			let clip = area(10., 10., 12., 12.);
+			Canvas::new(&mut partial, w, scale, &mut fonts)
+				.unwrap()
+				.clipped(clip, |c| c.polyline_additive(&pts, 4., 1.2, false))
+				.unwrap();
+			let (l, t, r, b) = (
+				(clip.x * scale).round() as usize,
+				(clip.y * scale).round() as usize,
+				(clip.right() * scale).round() as usize,
+				(clip.bottom() * scale).round() as usize,
+			);
+			for y in t..b.min(h) {
+				for x in l..r.min(w) {
+					assert_eq!(partial[y * w + x], full[y * w + x], "scale {scale} mismatch at ({x},{y})");
+				}
+			}
+			assert_eq!(partial[0], 0x080c14);
+		}
+	}
+
+	#[test]
+	fn glow_disc_additive_falls_off_quadratically_saturates_and_clips() {
+		let mut fonts = empty_fonts();
+		let mut out = vec![0x101010; 32 * 32];
+		{
+			let mut c = Canvas::new(&mut out, 32, 1., &mut fonts).unwrap();
+			c.glow_disc_additive(16.5, 16.5, 8., 0x00ff00, 1.);
+			let center_g = (c.pixels[16 * 32 + 16] >> 8) & 255;
+			let mid_g = (c.pixels[16 * 32 + 20] >> 8) & 255;
+			let outside = c.pixels[16 * 32 + 2];
+			assert_eq!(center_g, 255);
+			assert!(mid_g > 0x10 && mid_g < center_g);
+			assert_eq!(outside, 0x101010);
+
+			// Intensity 2.0 saturates cleanly without overflow or wrap-around.
+			c.fill_bg(0x404040);
+			c.glow_disc_additive(16.5, 16.5, 6., 0xffffff, 2.);
+			assert_eq!(c.pixels[16 * 32 + 16], 0xffffff);
+
+			// Invalid inputs are no-ops.
+			c.fill_bg(0x101010);
+			c.glow_disc_additive(f32::NAN, 16., 6., 0xff0000, 1.);
+			c.glow_disc_additive(16., 16., 0., 0xff0000, 1.);
+			c.glow_disc_additive(16., 16., 6., 0xff0000, 0.);
+			assert_eq!(c.pixels[16 * 32 + 16], 0x101010);
+		}
+		for scale in [1.0_f32, 1.25, 1.5, 2.] {
+			let w = (32. * scale).ceil() as usize;
+			let h = (32. * scale).ceil() as usize;
+			let mut full = vec![0x080c14; w * h];
+			let mut partial = full.clone();
+			Canvas::new(&mut full, w, scale, &mut fonts)
+				.unwrap()
+				.glow_disc_additive(16., 16., 8., 0x80c0ff, 1.4);
+			let clip = area(12., 12., 10., 10.);
+			Canvas::new(&mut partial, w, scale, &mut fonts)
+				.unwrap()
+				.clipped(clip, |c| c.glow_disc_additive(16., 16., 8., 0x80c0ff, 1.4))
+				.unwrap();
+			let l = (clip.x * scale).round() as usize;
+			let t = (clip.y * scale).round() as usize;
+			let r = (clip.right() * scale).round() as usize;
+			let b = (clip.bottom() * scale).round() as usize;
+			for y in t..b.min(h) {
+				for x in l..r.min(w) {
+					assert_eq!(partial[y * w + x], full[y * w + x], "scale {scale} mismatch at ({x},{y})");
+				}
+			}
+			assert_eq!(partial[0], 0x080c14);
+		}
 	}
 }

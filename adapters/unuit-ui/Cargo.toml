@@ -1,6 +1,6 @@
 [package]
 name = "unuit-ui"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/usagi/un-uit"
@@ -27,7 +27,7 @@ live = ["data", "repeat", "dep:unuit-workbench", "unuit-workbench/data", "unuit-
 [dependencies]
 unuit-line = { version = "2.0.0", path = "../unuit-line", features = ["edit"] }
 unuit = { version = "2.0.0", path = "../..", optional = true, default-features = false, features = ["layout"] }
-unuit-canvas = { version = "2.0.0", path = "../unuit-canvas", optional = true, default-features = false }
+unuit-canvas = { version = "2.1.0", path = "../unuit-canvas", optional = true, default-features = false }
 unuit-workbench = { version = "2.0.0", path = "../unuit-workbench", optional = true, default-features = false }
 winit = { version = "0.30.13", optional = true, default-features = false, features = ["x11", "rwh_06"] }
 arboard = { version = "3.7", optional = true, default-features = false }
