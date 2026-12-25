@@ -553,6 +553,15 @@ impl Fonts {
 		let f = &self.faces[index];
 		f.as_scaled(size * f.height_unscaled() / f.units_per_em().unwrap_or(f.height_unscaled()))
 	}
+	/// Distance from the middle of a line down to its baseline. The primary face sets it for
+	/// every glyph, so that fallback faces with other metrics share one baseline.
+	fn rise(&self, size: f32) -> f32 {
+		if self.faces.is_empty() {
+			return 0.;
+		}
+		let f = self.scaled_face(0, size);
+		(f.ascent() + f.descent()) * 0.5
+	}
 	fn face(&self, c: char, size: f32) -> ab_glyph::PxScaleFont<&FontArc> {
 		self.scaled_face(self.face_index(c), size)
 	}
@@ -1062,6 +1071,7 @@ impl Surface for Canvas<'_> {
 	fn text(&mut self, b: Bounds, run: &Self::Text, ink: u32, scroll: f32) {
 		let [l, t, r, bottom] = self.clip(b);
 		let z = self.scale;
+		let rise = self.fonts.rise(run.size * z);
 		for (i, line) in run.plan.lines().enumerate() {
 			let y = b.y + (i as f32 + 0.5) * run.height;
 			if y - run.height * 0.5 >= b.bottom() {
@@ -1099,7 +1109,7 @@ impl Surface for Canvas<'_> {
 							let glyph = ab_glyph::Glyph {
 								id: ab_glyph::GlyphId(gid),
 								scale: f.scale(),
-								position: point(x.round(), (y * z + (f.ascent() + f.descent()) * 0.5).round()),
+								position: point(x.round(), (y * z + rise).round()),
 							};
 							if let Some(layers) = self.fonts.color_tables.get(fi).and_then(Option::as_ref).and_then(|t| t.layers(gid)) {
 								for layer in layers {
@@ -1187,10 +1197,7 @@ impl Surface for Canvas<'_> {
 					let mut glyph = f.scaled_glyph(ch);
 					let natural = f.h_advance(glyph.id);
 					let advance = self.fonts.advance(ch, run.size * z, natural);
-					glyph.position = point(
-						(x + (advance - natural) * 0.5).round(),
-						(y * z + (f.ascent() + f.descent()) * 0.5).round(),
-					);
+					glyph.position = point((x + (advance - natural) * 0.5).round(), (y * z + rise).round());
 					x += advance;
 					#[cfg(feature = "color-emoji")]
 					if let Some(layers) = self
@@ -1384,6 +1391,24 @@ mod api_tests {
 		c.clipped(unuit::area(0., 0., 2., 2.), |c| c.shade_with(0xff112233, 2.0)).unwrap();
 		assert_eq!(c.pixels[0], 0x112233);
 		assert_eq!(c.pixels[2], bg);
+	}
+
+	#[cfg(all(feature = "system-fonts", any(target_os = "windows", target_os = "linux")))]
+	#[test]
+	fn fallback_faces_share_the_primary_baseline() {
+		let mut fonts = Fonts::system().unwrap();
+		for size in [12., 14., 16., 21., 24., 30.] {
+			let mut bottom = |text: &str| {
+				let mut out = vec![0; 100 * 100];
+				let mut c = Canvas::new(&mut out, 100, 1., &mut fonts).unwrap();
+				let run = c.prepare(text, size, 100., Mode::Natural).unwrap();
+				c.text(unuit::area(10., 0., 80., 100.), &run, 0xffffff, 0.);
+				(0..100).rev().find(|y| out[y * 100..][..100].iter().any(|p| p & 255 > 96)).unwrap() as f32
+			};
+			// Kanji reach a little below the baseline that digits stand on.
+			let below = bottom("国") - bottom("1");
+			assert!((0. ..=size * 0.15).contains(&below), "{size}: {below}");
+		}
 	}
 
 	#[test]
