@@ -42,7 +42,20 @@ pub struct WindowPlacement {
 	pub scale_factor: f64,
 }
 type PlacementHook = Box<dyn FnMut(WindowPlacement)>;
-type WindowCreatedHook = Box<dyn Fn(&Window)>;
+type WindowCreatedHook = Box<dyn Fn(&Window) -> Result<()>>;
+type VisibilityHook = Box<dyn FnMut(bool)>;
+
+fn notify_visibility_transition(slot: &mut Option<VisibilityHook>, prev: bool, next: bool) {
+	if prev == next {
+		return;
+	}
+	if let Some(mut hook) = slot.take() {
+		hook(next);
+		if slot.is_none() {
+			*slot = Some(hook);
+		}
+	}
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VisibilityCmd {
@@ -171,6 +184,7 @@ pub struct Options<K> {
 	placement_exit: Option<PlacementHook>,
 	hide_on_blur: bool,
 	window_created: Option<WindowCreatedHook>,
+	visibility_changed: Option<VisibilityHook>,
 }
 impl<K> Options<K> {
 	pub fn new(title: &str, width: u32) -> Self {
@@ -184,6 +198,7 @@ impl<K> Options<K> {
 			placement_exit: None,
 			hide_on_blur: false,
 			window_created: None,
+			visibility_changed: None,
 		}
 	}
 	/// Register a callback invoked once on window exit or suspension with the last
@@ -210,7 +225,24 @@ impl<K> Options<K> {
 	/// Note: on Wayland, hiding destroys the native surface, so this hook runs
 	/// again each time the window is recreated on `show()` / `show_at()`.
 	pub fn on_window_created(mut self, hook: impl Fn(&Window) + 'static) -> Self {
+		self.window_created = Some(Box::new(move |w| {
+			hook(w);
+			Ok(())
+		}));
+		self
+	}
+	/// Like [`Self::on_window_created`], but returns a `Result<()>` so initialization
+	/// failures propagate out of `run()` / `Desktop::run()` without committing a
+	/// visibility transition or leaving a half-configured surface active.
+	pub fn try_on_window_created(mut self, hook: impl Fn(&Window) -> Result<()> + 'static) -> Self {
 		self.window_created = Some(Box::new(hook));
+		self
+	}
+	/// Register an observation hook invoked whenever the committed logical visibility
+	/// state transitions (`false -> true` or `true -> false`). Does not fire for the
+	/// initial state, duplicate requests, or failed window creation.
+	pub fn on_visibility_changed(mut self, hook: impl FnMut(bool) + 'static) -> Self {
+		self.visibility_changed = Some(Box::new(hook));
 		self
 	}
 }
@@ -355,6 +387,7 @@ pub fn run_dialogs<K: Copy + Eq, R>(
 	mut hook: impl FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Response<R>,
 ) -> Result<Finished<R>> {
 	let placement_exit = options.placement_exit.take();
+	let visibility_changed = options.visibility_changed.take();
 	let mut router = Host::default();
 	router.router.style = options.style;
 	let events = EventLoop::new()?;
@@ -408,6 +441,7 @@ pub fn run_dialogs<K: Copy + Eq, R>(
 		error: None,
 		placement: PlacementTracker::default(),
 		placement_exit,
+		visibility_changed,
 		finished: Finished {
 			value: None,
 			frames: 0,
@@ -455,6 +489,7 @@ struct App<'a, K, R, F> {
 	error: Option<Box<dyn std::error::Error>>,
 	placement: PlacementTracker,
 	placement_exit: Option<PlacementHook>,
+	visibility_changed: Option<VisibilityHook>,
 	finished: Finished<R>,
 }
 impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Response<R>> App<'_, K, R, F> {
@@ -477,8 +512,10 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		0.
 	}
 	fn set_shown(&mut self, shown: bool) {
+		let prev = self.shown;
 		self.shown = shown;
 		self.visible_flag.store(shown, Ordering::Release);
+		notify_visibility_transition(&mut self.visibility_changed, prev, shown);
 	}
 	fn open(&mut self, events: &ActiveEventLoop) -> Result<()> {
 		let width = self.options.width as f32;
@@ -500,7 +537,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		}
 		let window = Rc::new(events.create_window(attr)?);
 		if let Some(hook) = &self.options.window_created {
-			hook(&window);
+			hook(&window)?;
 		}
 		let context = Context::new(window.clone())?;
 		let surface = softbuffer::Surface::new(&context, window.clone())?;
@@ -543,6 +580,8 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 				_ => {}
 			}
 		}
+		#[cfg(feature = "expressive")]
+		self.fonts.shrink_scratch();
 	}
 	fn finish_placement(&mut self) {
 		if let Some(out) = &self.output {
@@ -802,9 +841,9 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		let restored = match take_visibility_cmd(&self.visibility) {
 			Some(cmd @ VisibilityCmd::Show { position }) => {
 				let action = plan_visibility_cmd(cmd, self.output.is_some(), self.resumed, self.wayland);
-				self.set_shown(true);
 				match action {
 					VisibilityAction::ShowExisting { position } => {
+						self.set_shown(true);
 						let out = self.output.as_ref().unwrap();
 						if let Some((x, y)) = position {
 							out.window.set_outer_position(PhysicalPosition::new(x, y));
@@ -820,16 +859,22 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 						true
 					}
 					VisibilityAction::CreateWindow => {
+						let prev_shown = self.shown;
+						self.shown = true;
 						self.pending_position = position;
 						if let Err(e) = self.open(events) {
+							self.shown = prev_shown;
 							self.error = Some(e);
 							events.exit();
 							return;
 						}
+						self.visible_flag.store(true, Ordering::Release);
+						notify_visibility_transition(&mut self.visibility_changed, prev_shown, true);
 						true
 					}
 					_ => {
 						self.pending_position = position;
+						self.set_shown(true);
 						false
 					}
 				}
@@ -1020,5 +1065,21 @@ mod tests {
 		// X11/Xwayland may emit a spurious Focused(false) immediately after map before Focused(true).
 		assert!(!should_hide_on_blur(true, true, false));
 		assert!(should_hide_on_blur(true, true, true));
+	}
+
+	#[test]
+	fn visibility_hook_fires_only_on_transitions() {
+		let log = Rc::new(RefCell::new(Vec::new()));
+		let log_cb = log.clone();
+		let mut hook: Option<VisibilityHook> = Some(Box::new(move |v| log_cb.borrow_mut().push(v)));
+		notify_visibility_transition(&mut hook, false, false);
+		notify_visibility_transition(&mut hook, true, true);
+		assert!(log.borrow().is_empty());
+		notify_visibility_transition(&mut hook, false, true);
+		notify_visibility_transition(&mut hook, true, true);
+		notify_visibility_transition(&mut hook, true, false);
+		notify_visibility_transition(&mut hook, false, false);
+		assert_eq!(*log.borrow(), vec![true, false]);
+		assert!(hook.is_some());
 	}
 }

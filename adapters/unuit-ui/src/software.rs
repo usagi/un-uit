@@ -38,6 +38,9 @@ impl Prepared for Run {
 
 impl Surface for Canvas<'_> {
 	type Text = Arc<Run>;
+	fn scale_factor(&self) -> f32 {
+		self.scale()
+	}
 	fn clipped<R>(&mut self, b: Bounds, draw: impl FnOnce(&mut Self) -> R) -> Result<R, Error> {
 		<Canvas<'_> as unuit_canvas::Surface>::clipped(self, b, draw)
 	}

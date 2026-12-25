@@ -89,7 +89,7 @@ impl PolyScratch {
 	fn begin(&mut self, len: usize) -> (&mut [PolyCell], u32) {
 		if self.cells.capacity() > 1_048_576 && len <= 262_144 {
 			self.small_streak = self.small_streak.saturating_add(1);
-			if self.small_streak >= 8 {
+			if self.small_streak >= 32 {
 				self.cells.truncate(len);
 				self.cells.shrink_to_fit();
 				self.small_streak = 0;
@@ -1121,22 +1121,48 @@ mod tests {
 		let _ = scratch.begin(1_048_577);
 		let initial_cap = scratch.cells.capacity();
 		assert!(initial_cap > 1_048_576);
-		// 7 small calls keep capacity.
-		for _ in 0..7 {
+		// 31 small calls keep capacity (avoids intra-frame thrash).
+		for _ in 0..31 {
 			let _ = scratch.begin(1024);
 			assert!(scratch.cells.capacity() > 1_048_576);
 		}
 		// Large call resets the streak.
 		let _ = scratch.begin(300_000);
 		assert!(scratch.cells.capacity() > 1_048_576);
-		// 7 more small calls still keep capacity.
-		for _ in 0..7 {
+		// 31 more small calls still keep capacity.
+		for _ in 0..31 {
 			let _ = scratch.begin(1024);
 			assert!(scratch.cells.capacity() > 1_048_576);
 		}
-		// 8th small call shrinks capacity below the threshold.
+		// 32nd small call shrinks capacity down to the requested size.
 		let _ = scratch.begin(1024);
 		assert!(scratch.cells.capacity() <= 1024);
+	}
+
+	#[test]
+	fn fonts_shrink_scratch_reclaims_polyline_buffer_only() {
+		let mut fonts = Fonts::empty_for_test();
+		let pts = [
+			PolyPoint {
+				x: 1.,
+				y: 1.,
+				color: 0xff0000,
+				alpha: 1.,
+			},
+			PolyPoint {
+				x: 12.,
+				y: 12.,
+				color: 0x00ff00,
+				alpha: 1.,
+			},
+		];
+		let mut px = vec![0u32; 16 * 16];
+		Canvas::new(&mut px, 16, 1., &mut fonts).unwrap().polyline_alpha(&pts, 2., false);
+		assert!(fonts.poly_scratch.cells.capacity() > 0);
+		let runs_before = fonts.runs.len();
+		fonts.shrink_scratch();
+		assert_eq!(fonts.poly_scratch.cells.capacity(), 0);
+		assert_eq!(fonts.runs.len(), runs_before);
 	}
 
 	#[test]

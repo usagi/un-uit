@@ -1826,7 +1826,7 @@ version = "2.0.0"
 
 [[package]]
 name = "unuit-canvas"
-version = "2.2.1"
+version = "2.3.0"
 dependencies = [
  "ab_glyph",
  "png",
@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "unuit-shell"
-version = "2.2.1"
+version = "2.3.0"
 dependencies = [
  "arboard",
  "softbuffer",
@@ -1893,7 +1893,7 @@ dependencies = [
 
 [[package]]
 name = "unuit-ui"
-version = "2.2.1"
+version = "2.3.0"
 dependencies = [
  "arboard",
  "toml",

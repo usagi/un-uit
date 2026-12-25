@@ -488,6 +488,12 @@ impl Fonts {
 		#[cfg(feature = "expressive")]
 		self.poly_scratch.clear();
 	}
+	/// Release the polyline rasterization scratch buffer without evicting cached font glyphs.
+	/// Useful when hiding a resident window or after transient high-resolution renders.
+	#[cfg(feature = "expressive")]
+	pub fn shrink_scratch(&mut self) {
+		self.poly_scratch.clear();
+	}
 	#[cfg(feature = "color-emoji")]
 	fn resolve_cluster(&self, cluster: &str) -> Option<GlyphSource> {
 		cluster.chars().nth(1)?;
@@ -585,6 +591,10 @@ impl<'a> Canvas<'a> {
 	}
 	pub fn geometry(&self) -> (usize, usize, f32) {
 		(self.width, self.pixels.len() / self.width, self.scale)
+	}
+	/// Physical-to-logical DPI scale factor of this canvas.
+	pub fn scale(&self) -> f32 {
+		self.scale
 	}
 	/// Physical half-open edges `[left, top, right, bottom]` before damage clipping.
 	pub fn region(&self, b: Bounds) -> [usize; 4] {

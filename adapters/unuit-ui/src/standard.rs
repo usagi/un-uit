@@ -33,6 +33,12 @@ pub trait Surface {
 	{
 		Err(Error::InvalidMetric)
 	}
+	/// Physical-to-logical DPI scale factor of this surface (`1.0` by default).
+	/// Used by fractional-DPI-aware widgets (such as `TabStyle::Folder`) to snap
+	/// shared borders to physical pixel edges consistently across measure, paint, and hit-testing.
+	fn scale_factor(&self) -> f32 {
+		1.0
+	}
 	fn prepare(&mut self, text: &str, size: f32, height: f32, mode: Mode) -> Result<Self::Text, Error>;
 	fn text(&mut self, viewport: Bounds, run: &Self::Text, color: u32, scroll: f32);
 	/// Zero stroke fills the shape. Other strokes are inside the rectangle.

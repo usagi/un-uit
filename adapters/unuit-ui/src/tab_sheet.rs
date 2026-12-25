@@ -44,6 +44,10 @@ impl Default for TabSheetSpec {
 }
 
 impl TabSheetSpec {
+	/// Return `true` when all metrics are finite, non-negative, and `tab_height > 0`.
+	pub fn is_valid(self) -> bool {
+		self.valid()
+	}
 	fn valid(self) -> bool {
 		let values = [
 			self.tab_height,

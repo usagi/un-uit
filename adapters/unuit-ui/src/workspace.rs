@@ -174,6 +174,8 @@ pub struct Workspace<K> {
 	key_up: Option<N>,
 	changed: bool,
 	tab_style: TabStyle,
+	tab_sheet_spec: crate::tab_sheet::TabSheetSpec,
+	scale: f32,
 }
 impl<K> Default for Workspace<K> {
 	fn default() -> Self {
@@ -197,6 +199,8 @@ impl<K> Default for Workspace<K> {
 			key_up: None,
 			changed: false,
 			tab_style: TabStyle::Flat,
+			tab_sheet_spec: crate::tab_sheet::TabSheetSpec::default(),
+			scale: 1.,
 		}
 	}
 }
@@ -226,6 +230,40 @@ impl<K: Copy + Eq> Workspace<K> {
 	}
 	pub fn tab_style(&self) -> TabStyle {
 		self.tab_style
+	}
+	/// Configure custom connected folder-tab geometry when valid.
+	pub fn with_tab_sheet_spec(mut self, spec: crate::tab_sheet::TabSheetSpec) -> Self {
+		if spec.is_valid() {
+			self.tab_sheet_spec = spec;
+		}
+		self
+	}
+	/// Replace folder-tab geometry metrics, returning `false` if `spec` is invalid.
+	pub fn set_tab_sheet_spec(&mut self, spec: crate::tab_sheet::TabSheetSpec) -> bool {
+		if !spec.is_valid() {
+			return false;
+		}
+		if self.tab_sheet_spec != spec {
+			self.tab_sheet_spec = spec;
+			self.measured = None;
+		}
+		true
+	}
+	/// Current folder-tab geometry specification.
+	pub fn tab_sheet_spec(&self) -> crate::tab_sheet::TabSheetSpec {
+		self.tab_sheet_spec
+	}
+	/// Set the DPI scale used by `resting_height()` for `TabStyle::Folder` snapping.
+	/// `paint()` updates this automatically from `Surface::scale_factor()`.
+	pub fn set_scale_factor(&mut self, scale: f32) -> bool {
+		if !scale.is_finite() || scale <= 0. {
+			return false;
+		}
+		if self.scale != scale {
+			self.scale = scale;
+			self.measured = None;
+		}
+		true
 	}
 	pub fn set_tab_dirty(&mut self, id: K, dirty: bool) -> bool {
 		let Some(p) = self.pages.iter_mut().find(|p| p.id == id) else {
@@ -404,7 +442,12 @@ impl<K: Copy + Eq> Workspace<K> {
 	pub(crate) fn resting_height(&self, width: f32) -> f32 {
 		let mut bar = Bar::default();
 		if self.tab_style == TabStyle::Folder && !self.pages.is_empty() {
-			let tab_h = crate::tab_sheet::TabSheetSpec::default().tab_height;
+			let raw_h = self.tab_sheet_spec.tab_height;
+			let tab_h = if self.scale != 1. {
+				(raw_h * self.scale).round() / self.scale
+			} else {
+				raw_h
+			};
 			if self.tools.is_empty() {
 				tab_h
 			} else {
@@ -608,9 +651,19 @@ impl<K: Copy + Eq> Workspace<K> {
 		if b.w < 56. || !b.w.is_finite() || !b.h.is_finite() {
 			return Err(PaintError::Layout(LayoutError::InvalidBounds));
 		}
+		let raw_scale = s.scale_factor();
+		let scale = if raw_scale.is_finite() && raw_scale > 0. { raw_scale } else { 1. };
+		if self.scale != scale {
+			self.scale = scale;
+			self.measured = None;
+		}
 		let folder_layout = if self.tab_style == TabStyle::Folder && !self.pages.is_empty() {
-			let spec = crate::tab_sheet::TabSheetSpec::default();
-			let tab_h = spec.tab_height;
+			let spec = self.tab_sheet_spec;
+			let layout = crate::tab_sheet::TabSheetLayout::compute_snapped(b, self.pages.len(), Some(self.active), spec, scale);
+			let tab_h = layout
+				.as_ref()
+				.and_then(|l| l.ears().first())
+				.map_or(spec.tab_height, |e| e.hit.bottom() - b.y);
 			if self.tools.is_empty() {
 				self.bar.cells.clear();
 				self.bar.hidden.clear();
@@ -620,7 +673,6 @@ impl<K: Copy + Eq> Workspace<K> {
 					.layout(b.local(0., tab_h + 4., b.w, (b.h - tab_h - 4.).max(0.)), 0, &self.tools);
 				self.bar.height += tab_h + 4.;
 			}
-			let layout = crate::tab_sheet::TabSheetLayout::compute(b, self.pages.len(), Some(self.active), spec);
 			if let Some(ref l) = layout {
 				let ears = l.ears().iter().map(|ear| Cell {
 					slot: Slot::Tab(ear.index),
@@ -629,6 +681,7 @@ impl<K: Copy + Eq> Workspace<K> {
 				// Insert ears before toolbar cells so F6 lands on Tab 0 first, matching Flat.
 				self.bar.cells.splice(0..0, ears);
 			}
+			self.measured = Some((b.w, self.bar.height));
 			layout
 		} else {
 			self.bar.layout(b, self.pages.len(), &self.tools);
@@ -1232,5 +1285,63 @@ mod tests {
 		assert!(ws.enable_tab(2));
 		assert_eq!(ws.tab_disabled_reason(2), None);
 		assert!(!ws.enable_tab(999));
+	}
+
+	struct ScaledTestSurface(f32);
+	impl Surface for ScaledTestSurface {
+		type Text = crate::Plan;
+		fn scale_factor(&self) -> f32 {
+			self.0
+		}
+		fn clipped<R>(&mut self, _: Bounds, draw: impl FnOnce(&mut Self) -> R) -> Result<R, crate::Error> {
+			Ok(draw(self))
+		}
+		fn prepare(&mut self, text: &str, size: f32, _: f32, mode: crate::Mode) -> Result<Self::Text, crate::Error> {
+			crate::Plan::new(text, mode, |s| s.chars().count() as f32 * size * 0.5)
+		}
+		fn text(&mut self, _: Bounds, _: &Self::Text, _: u32, _: f32) {}
+		fn rect(&mut self, _: Bounds, _: f32, _: u32, _: f32) {}
+	}
+
+	#[test]
+	fn folder_custom_spec_and_fractional_dpi_snapping() {
+		let custom = crate::tab_sheet::TabSheetSpec {
+			tab_height: 42.3,
+			..Default::default()
+		};
+		let mut ws = Workspace::new(1u32, "Alpha")
+			.with_tab_style(TabStyle::Folder)
+			.with_tab_sheet_spec(custom);
+		ws.add_tab(2, "Beta", make_form(102)).unwrap();
+		ws.add_tab(3, "Gamma", make_form(103)).unwrap();
+		assert_eq!(ws.tab_sheet_spec(), custom);
+
+		// Invalid specs are rejected without mutating existing spec.
+		let mut invalid = custom;
+		invalid.tab_height = 0.;
+		assert!(!ws.set_tab_sheet_spec(invalid));
+		invalid.tab_height = f32::NAN;
+		assert!(!ws.set_tab_sheet_spec(invalid));
+		assert_eq!(ws.tab_sheet_spec(), custom);
+		assert!(!ws.set_scale_factor(0.));
+		assert!(!ws.set_scale_factor(f32::INFINITY));
+
+		let mut root = make_form(100);
+		let mut router = Router::default();
+		let b = unuit::area(5.3, 7.1, 311.7, 200.);
+		for scale in [1.25_f32, 1.5, 1.75] {
+			ws.paint(&mut root, &mut router, b, &mut ScaledTestSurface(scale), None).unwrap();
+			let t1 = ws.tab_bounds(1).unwrap();
+			let t2 = ws.tab_bounds(2).unwrap();
+			let t3 = ws.tab_bounds(3).unwrap();
+			// Adjacent tab ears share exact snapped physical edges.
+			assert_eq!(t1.right(), t2.x, "scale {scale}: tab1/tab2 edge mismatch");
+			assert_eq!(t2.right(), t3.x, "scale {scale}: tab2/tab3 edge mismatch");
+			for edge in [t1.x, t1.right(), t2.right(), t3.right(), t1.y, t1.bottom()] {
+				let px = edge * scale;
+				assert!((px - px.round()).abs() < 1e-3, "scale {scale}: edge {edge} not snapped ({px})");
+			}
+			assert_eq!(ws.height(b.w), ws.bar.height);
+		}
 	}
 }

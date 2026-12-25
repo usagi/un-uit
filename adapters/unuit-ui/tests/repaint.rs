@@ -164,3 +164,39 @@ fn workspace_flat_and_folder_partial_repaint_and_state() {
 		}
 	}
 }
+
+#[cfg(feature = "system-fonts")]
+#[test]
+fn workspace_folder_custom_spec_five_scale_partial_repaint() {
+	let spec = TabSheetSpec {
+		tab_height: 41.3,
+		ear_recess: 5.0,
+		ear_inset: 3.0,
+		ear_radius: 7.0,
+		active_ear_radius: 10.0,
+		sheet_top_radius: 6.0,
+		sheet_bottom_radius: 9.0,
+		border_width: 1.0,
+		accent_height: 3.0,
+		accent_inset: 10.0,
+		min_tab_width: 44.0,
+	};
+	let bounds = area(6.3, 5.7, 355.5, 185.0);
+	let clips = [area(0.0, 0.0, 188.2, 62.5), area(110.4, 20.1, 195.7, 130.8)];
+	let mut root = Form::declare([Input::new(10u32, "Host")]).unwrap();
+	let second = Form::declare([Input::new(20u32, "User")]).unwrap();
+	let third = Form::declare([Input::new(30u32, "Log")]).unwrap();
+	let mut ws = Workspace::new(1u32, "Main")
+		.with_tab_style(TabStyle::Folder)
+		.with_tab_sheet_spec(spec);
+	ws.add_tab(2, "Auth", second).unwrap();
+	ws.add_tab(3, "Audit", third).unwrap();
+	ws.set_tab_dirty(1, true);
+	ws.set_tab_disabled(2, Some("Locked"));
+
+	let mut host = DialogHost::default();
+	host.install(ws);
+	assert_partial_matches_full(380.0, 210.0, 0x10141c, &clips, |c| {
+		host.paint(&mut root, bounds, c).unwrap();
+	});
+}
