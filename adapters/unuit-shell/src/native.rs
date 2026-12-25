@@ -586,6 +586,10 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		self.router.dismiss_popup();
 		self.router.active_mut(self.form).set_active(false);
 		self.router.router.invalidate();
+		#[cfg(feature = "desktop")]
+		if let Some(m) = &mut self.mount {
+			m.state.cache.reset();
+		}
 		self.dirty = true;
 		if let Some(out) = &self.output {
 			self.placement.record_window(&out.window);
@@ -670,6 +674,10 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		}
 		if let Occluded(hidden) = event {
 			self.occluded = hidden;
+			#[cfg(feature = "desktop")]
+			if !hidden && let Some(m) = &mut self.mount {
+				m.state.cache.reset();
+			}
 			self.router.router.invalidate();
 			self.request(true);
 			return Ok(());

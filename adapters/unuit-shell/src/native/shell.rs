@@ -1499,6 +1499,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 						let o = child.present.output.as_ref().unwrap();
 						o.window.set_minimized(false);
 						o.window.set_visible(true);
+						child.layers.cache.reset();
 						child.dirty = true;
 						o.window.request_redraw();
 					}
@@ -1618,6 +1619,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 						out.window.set_minimized(false);
 						out.window.set_visible(true);
 						out.window.focus_window();
+						w.layers.cache.reset();
 						w.dirty = true;
 						out.window.request_redraw();
 						self.restore_window_focus(target);
@@ -1665,6 +1667,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				w.pages[idx].panes.suspend(w.present.output.as_ref().map(|o| o.window.as_ref()));
 				w.pages[idx].form.set_active(false);
 				w.host.router.invalidate();
+				w.layers.cache.reset();
 				w.dirty = true;
 				if let Some(out) = &w.present.output {
 					w.host.sync_ime(&w.pages[idx].form, &out.window);
@@ -2061,5 +2064,46 @@ mod tests {
 		let wrapped: Box<dyn std::error::Error> = Box::new(WindowCreatedError(Box::new(CustomHookErr(7))));
 		let unwrapped = unwrap_window_created_error(wrapped);
 		assert_eq!(unwrapped.downcast_ref::<CustomHookErr>().map(|e| e.0), Some(7));
+	}
+
+	#[test]
+	fn layer_cache_reset_forces_full_repaint_after_reshow() {
+		let mut fonts = Fonts::empty();
+		let mut px = vec![0u32; 200 * 120];
+		let mut cache = layers::Cache::<u32>::default();
+		let layout_a = Layout::new(
+			area(0., 0., 200., 30.),
+			0,
+			[
+				Layer::new(1, area(0., 30., 100., 90.), 1),
+				Layer::new(2, area(100., 30., 100., 90.), 1),
+			],
+		);
+		let layout_b = Layout::new(
+			area(0., 0., 200., 30.),
+			0,
+			[
+				Layer::new(1, area(0., 30., 100., 90.), 2),
+				Layer::new(2, area(100., 30., 100., 90.), 1),
+			],
+		);
+		let mut c = Canvas::new(&mut px, 200, 1., &mut fonts).unwrap();
+		let d0 = cache.paint(&mut c, &layout_a, 0x101010, 0, |_, _| Ok(()), |_, _| Ok(())).unwrap();
+		assert!(cache.has_cached_frame());
+		assert_eq!(d0.draws, 2);
+		assert!(d0.form_painted);
+		assert_eq!(d0.pixels(), 200 * 120);
+
+		let d1 = cache.paint(&mut c, &layout_b, 0x101010, 1, |_, _| Ok(()), |_, _| Ok(())).unwrap();
+		assert_eq!(d1.draws, 1);
+		assert!(!d1.form_painted);
+		assert!(d1.pixels() < 200 * 120);
+
+		// Resetting on hide/reshow/un-occlude must repaint every layer and the form even when age == 1.
+		cache.reset();
+		let d2 = cache.paint(&mut c, &layout_b, 0x101010, 1, |_, _| Ok(()), |_, _| Ok(())).unwrap();
+		assert_eq!(d2.draws, 2);
+		assert!(d2.form_painted);
+		assert_eq!(d2.pixels(), 200 * 120);
 	}
 }

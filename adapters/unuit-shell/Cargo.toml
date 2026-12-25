@@ -1,6 +1,6 @@
 [package]
 name = "unuit-shell"
-version = "3.0.1"
+version = "3.0.2"
 rust-version = "1.100.0"
 edition = "2024"
 license = "MIT"

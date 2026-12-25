@@ -258,6 +258,10 @@ impl<K: Copy + Eq> Cache<K> {
 	pub fn reset(&mut self) {
 		self.frames = [None, None]
 	}
+	#[cfg(test)]
+	pub(crate) fn has_cached_frame(&self) -> bool {
+		self.frames.iter().any(Option::is_some)
+	}
 	/// Paint against a buffer of the indicated age. Pass zero if its contents
 	/// are not trusted. Present the returned rectangles, including buffer repairs.
 	/// The form callback can be skipped only if the host's input layout is current.
