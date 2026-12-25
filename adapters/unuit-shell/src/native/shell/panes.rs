@@ -241,6 +241,15 @@ impl<K: Copy + Eq> Deck<K> {
 		self.captured = false;
 		to.captured = false;
 	}
+	pub(super) fn set_style(&mut self, style: PanelStyle<K>) {
+		for p in &mut self.items {
+			p.host.router.invalidate();
+			p.host.router.style = style;
+			p.dirty = true;
+			p.damage = None;
+			p.revision = p.revision.wrapping_add(1);
+		}
+	}
 	pub fn prepare(&mut self, style: PanelStyle<K>, composed: bool) -> Result<()> {
 		for i in 0..self.items.len() {
 			if !composed || self.items[..i].iter().any(|p| p.id == self.items[i].id) {

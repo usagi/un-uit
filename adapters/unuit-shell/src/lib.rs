@@ -3,10 +3,11 @@
 //! Upgrading from `2.x`? See the [3.0 migration guide](https://github.com/usagi/un-uit/blob/main/MIGRATION-3.0.md).
 //!
 //! Provides event-driven single-window hosting (`run`, `run_system`,
-//! `run_dialogs`, `Options`, `Wake` with `bring_to_front`, `WindowPlacement`),
-//! shared-edge fractional DPI snapping ([`PixelGrid`]), and — under the
-//! `desktop` feature — the multi-pane [`shell`] runtime (`Desktop`, `Page`,
-//! `ReplyTo`) and declarative [`app::App`] settings shell.
+//! `run_dialogs`, `Options`, `Wake` with `bring_to_front` and `set_hide_on_blur`,
+//! `WindowPlacement`), shared-edge fractional DPI snapping ([`PixelGrid`]), and
+//! — under the `desktop` feature — the multi-pane [`shell`] runtime (`Desktop`,
+//! `Page`, `ReplyTo`, `WindowSpec::{dynamic_style, dynamic_hide_on_blur}`) and
+//! declarative [`app::App`] settings shell.
 //!
 //! ## External type exposure policy (3.0)
 //!

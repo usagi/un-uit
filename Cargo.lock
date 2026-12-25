@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "unuit-shell"
-version = "3.0.2"
+version = "3.1.0"
 dependencies = [
  "softbuffer",
  "unuit",

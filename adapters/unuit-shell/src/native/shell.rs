@@ -74,6 +74,15 @@ impl<K: Copy, M> ReplyTo<K, M> {
 	pub fn is_visible(&self) -> bool {
 		self.wake.is_visible()
 	}
+	/// Enable or disable automatic hiding on `WindowEvent::Focused(false)` for
+	/// the primary window at runtime (for example, toggling a pinned window state).
+	pub fn set_hide_on_blur(&self, enabled: bool) {
+		self.wake.set_hide_on_blur(enabled);
+	}
+	/// Current `hide_on_blur` setting for the primary window.
+	pub fn hide_on_blur(&self) -> bool {
+		self.wake.hide_on_blur()
+	}
 	/// True means queued. Delivery also requires that the original window is still open.
 	pub fn post(&self, value: M) -> bool {
 		self.send.send((self.address, value)).is_ok() && self.wake.wake()
@@ -444,11 +453,44 @@ impl Presentation {
 		self.commit_shown(next, dst_flag);
 	}
 }
+fn same_panel_style<K: Copy + Eq>(a: &PanelStyle<K>, b: &PanelStyle<K>) -> bool {
+	let (fa, fb) = (&a.field, &b.field);
+	let (ca, cb) = (&fa.colors, &fb.colors);
+	let (ra, rb) = (&fa.rows, &fb.rows);
+	a.primary == b.primary
+		&& a.on_primary == b.on_primary
+		&& ca.fill == cb.fill
+		&& ca.border == cb.border
+		&& ca.text == cb.text
+		&& ca.muted == cb.muted
+		&& ca.focus == cb.focus
+		&& ca.selection == cb.selection
+		&& ca.error == cb.error
+		&& ca.alert == cb.alert
+		&& ra.label_height.to_bits() == rb.label_height.to_bits()
+		&& ra.input_height.to_bits() == rb.input_height.to_bits()
+		&& ra.feedback == rb.feedback
+		&& ra.gap.to_bits() == rb.gap.to_bits()
+		&& ra.row_gap.to_bits() == rb.row_gap.to_bits()
+		&& ra.leading.to_bits() == rb.leading.to_bits()
+		&& ra.trailing.to_bits() == rb.trailing.to_bits()
+		&& ra.min_text.to_bits() == rb.min_text.to_bits()
+		&& fa.radius.to_bits() == fb.radius.to_bits()
+		&& fa.inset_left.to_bits() == fb.inset_left.to_bits()
+		&& fa.inset_right.to_bits() == fb.inset_right.to_bits()
+		&& fa.size.to_bits() == fb.size.to_bits()
+		&& fa.line_height.to_bits() == fb.line_height.to_bits()
+		&& fa.show_caret == fb.show_caret
+		&& fa.outline == fb.outline
+}
+type StyleSource<S, K> = fn(&S) -> (PanelStyle<K>, u32);
 pub struct WindowSpec<S, K> {
 	joined: bool,
 	satellite: Option<docking::Satellite<S, K>>,
 	id: K,
 	options: Options<K>,
+	style_source: Option<StyleSource<S, K>>,
+	hide_on_blur_source: Option<fn(&S) -> bool>,
 	pages: Vec<Page<S, K>>,
 	path: Vec<usize>,
 	host: Host<K>,
@@ -474,6 +516,8 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 		Self {
 			id,
 			options,
+			style_source: None,
+			hide_on_blur_source: None,
 			pages: vec![home],
 			joined: false,
 			satellite: None,
@@ -505,6 +549,43 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 		self.present.committed = false;
 		self.options.attributes = self.options.attributes.with_active(false).with_visible(false);
 		self
+	}
+	/// Derive `(PanelStyle, background)` from the desktop model at startup and
+	/// after each hook call, automatically repainting when theme values change.
+	pub fn dynamic_style(mut self, source: fn(&S) -> (PanelStyle<K>, u32)) -> Self {
+		self.style_source = Some(source);
+		self
+	}
+	/// Derive `hide_on_blur` from the desktop model at startup and after each hook
+	/// call (for example, toggling a pinned window state). Takes precedence over
+	/// [`ReplyTo::set_hide_on_blur`] while configured.
+	pub fn dynamic_hide_on_blur(mut self, source: fn(&S) -> bool) -> Self {
+		self.hide_on_blur_source = Some(source);
+		self
+	}
+	fn sync_dynamic(&mut self, model: &S, primary_hide_on_blur: Option<&AtomicBool>) {
+		if let Some(f) = self.hide_on_blur_source {
+			let next = f(model);
+			self.options.hide_on_blur = next;
+			if let Some(flag) = primary_hide_on_blur {
+				flag.store(next, Ordering::Release);
+			}
+		} else if let Some(flag) = primary_hide_on_blur {
+			self.options.hide_on_blur = flag.load(Ordering::Acquire);
+		}
+		if let Some(f) = self.style_source {
+			let (next_style, next_bg) = f(model);
+			if !same_panel_style(&self.options.style, &next_style) || self.options.background != next_bg {
+				self.options.style = next_style;
+				self.options.background = next_bg;
+				self.host.router.invalidate();
+				self.host.router.style = next_style;
+				for p in &mut self.pages {
+					p.panes.set_style(next_style);
+				}
+				self.redraw();
+			}
+		}
 	}
 	pub(super) fn is_displayed(&self) -> bool {
 		self.visible && self.present.shown && !self.present.occluded && self.present.output.is_some()
@@ -852,6 +933,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 			if ids[..i].contains(&w.id) {
 				return Err(format!("duplicate window {:?}", w.id).into());
 			}
+			w.sync_dynamic(&self.model, None);
 			let pages: Vec<_> = w.pages.iter().map(|p| p.id).collect();
 			for (j, p) in w.pages.iter_mut().enumerate() {
 				p.panes.prepare(w.options.style, p.composition.is_some())?;
@@ -950,7 +1032,8 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 		events.set_control_flow(ControlFlow::Wait);
 		let (send, recv) = mpsc::channel();
 		let initial_vis = self.windows.first().is_some_and(|w| w.present.shown);
-		let wake = Wake::new(events.create_proxy(), initial_vis);
+		let initial_hide_on_blur = self.windows.first().is_some_and(|w| w.options.hide_on_blur);
+		let wake = Wake::new(events.create_proxy(), initial_vis, initial_hide_on_blur);
 		let fonts = match self.fonts.take() {
 			Some(f) => f,
 			None => Fonts::system()?,
@@ -1003,6 +1086,20 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 		let idx = self.primary_index();
 		let shown = self.desktop.windows.get(idx).is_some_and(|w| w.present.shown);
 		self.wake.visible.store(shown, Ordering::Release);
+	}
+	fn sync_primary_hide_on_blur(&self) {
+		let idx = self.primary_index();
+		if let Some(w) = self.desktop.windows.get(idx) {
+			self.wake.hide_on_blur.store(w.options.hide_on_blur, Ordering::Release);
+		}
+	}
+	fn sync_dynamic(&mut self) {
+		let primary_idx = self.primary_index();
+		let model = &self.desktop.model;
+		for (idx, w) in self.desktop.windows.iter_mut().enumerate() {
+			let flag = (idx == primary_idx).then_some(self.wake.hide_on_blur.as_ref());
+			w.sync_dynamic(model, flag);
+		}
 	}
 	fn restore_window_focus(&mut self, i: usize) {
 		let w = &mut self.desktop.windows[i];
@@ -1259,6 +1356,14 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 		} else {
 			Arc::new(AtomicBool::new(w.present.shown))
 		};
+		if i == primary_idx && w.hide_on_blur_source.is_none() {
+			w.options.hide_on_blur = self.wake.hide_on_blur.load(Ordering::Acquire);
+		}
+		let hide_on_blur_flag = if i == primary_idx {
+			self.wake.hide_on_blur.clone()
+		} else {
+			Arc::new(AtomicBool::new(w.options.hide_on_blur))
+		};
 		let mut driver = App {
 			mount: page.composition.as_ref().map(|comp| layers::Mount {
 				height: comp.height,
@@ -1274,6 +1379,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			pending: self.wake.pending.clone(),
 			visibility: self.wake.visibility.clone(),
 			visible_flag,
+			hide_on_blur_flag,
 			shown: w.present.shown,
 			committed_shown: w.present.committed,
 			focused_since_show: w.present.focused_since_show,
@@ -1401,6 +1507,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			Some(e) => e,
 			None => (self.hook)(&mut self.desktop, i, s, reply)?,
 		};
+		self.sync_dynamic();
 		let w = &mut self.desktop.windows[i];
 		if !matches!(effect, Effect::Keep | Effect::Changed | Effect::Redraw)
 			&& let Some(input) = &mut w.pages[j].input
@@ -1441,6 +1548,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 					self.drive(events, i, None)?
 				}
 				self.sync_primary_visibility();
+				self.sync_primary_hide_on_blur();
 				for w in &mut self.desktop.windows {
 					if w.visible {
 						w.arrange(&self.desktop.model)?
@@ -2105,5 +2213,61 @@ mod tests {
 		assert_eq!(d2.draws, 2);
 		assert!(d2.form_painted);
 		assert_eq!(d2.pixels(), 200 * 120);
+	}
+
+	#[test]
+	fn dynamic_style_and_hide_on_blur_update_window_and_panes() {
+		fn model_style(dark: &u32) -> (PanelStyle<u32>, u32) {
+			let mut style = PanelStyle::default();
+			if *dark != 0 {
+				style.field.colors.fill = 0x181c24;
+				style.field.colors.text = 0xeef2f7;
+				style.primary = 0x6fe4cc;
+				(style, 0x10141c)
+			} else {
+				(style, 0xf2f5fa)
+			}
+		}
+		fn model_hide(dark: &u32) -> bool {
+			*dark != 0
+		}
+		let mut w: WindowSpec<u32, u32> = window(1).dynamic_style(model_style).dynamic_hide_on_blur(model_hide);
+		let flag = Arc::new(AtomicBool::new(false));
+		// Startup sync applies dark=0.
+		w.sync_dynamic(&0, Some(&flag));
+		assert_eq!(w.options.background, 0xf2f5fa);
+		assert!(!w.options.hide_on_blur);
+		assert!(!flag.load(Ordering::Acquire));
+
+		// Seed a cached frame and verify unchanged sync is a no-op.
+		let mut fonts = Fonts::empty();
+		let mut px = vec![0u32; 40 * 40];
+		let layout = Layout::new(area(0., 0., 40., 40.), 0, []);
+		let mut c = Canvas::new(&mut px, 40, 1., &mut fonts).unwrap();
+		w.layers
+			.cache
+			.paint(&mut c, &layout, 0xf2f5fa, 0, |_, _| Ok(()), |_, _| Ok(()))
+			.unwrap();
+		assert!(w.layers.cache.has_cached_frame());
+		w.sync_dynamic(&0, Some(&flag));
+		assert!(w.layers.cache.has_cached_frame());
+
+		// Switching dark 0 -> 1 updates style, background, host router, hides-on-blur, and resets cache.
+		w.sync_dynamic(&1, Some(&flag));
+		assert_eq!(w.options.background, 0x10141c);
+		assert_eq!(w.options.style.primary, 0x6fe4cc);
+		assert_eq!(w.host.router.style.field.colors.fill, 0x181c24);
+		assert!(w.options.hide_on_blur);
+		assert!(flag.load(Ordering::Acquire));
+		assert!(!w.layers.cache.has_cached_frame());
+
+		// Without hide_on_blur_source, external atomic flag drives window hide_on_blur.
+		let mut manual: WindowSpec<u32, u32> = window(2);
+		let manual_flag = Arc::new(AtomicBool::new(true));
+		manual.sync_dynamic(&0, Some(&manual_flag));
+		assert!(manual.options.hide_on_blur);
+		manual_flag.store(false, Ordering::Release);
+		manual.sync_dynamic(&0, Some(&manual_flag));
+		assert!(!manual.options.hide_on_blur);
 	}
 }

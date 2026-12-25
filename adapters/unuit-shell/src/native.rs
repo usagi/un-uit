@@ -272,21 +272,32 @@ pub struct Wake {
 	pending: Arc<AtomicBool>,
 	visibility: Arc<Mutex<Option<VisibilityCmd>>>,
 	visible: Arc<AtomicBool>,
+	pub(crate) hide_on_blur: Arc<AtomicBool>,
 }
 impl Wake {
 	#[cfg(feature = "desktop")]
-	pub(crate) fn new(proxy: EventLoopProxy<()>, initially_visible: bool) -> Self {
+	pub(crate) fn new(proxy: EventLoopProxy<()>, initially_visible: bool, hide_on_blur: bool) -> Self {
 		Self {
 			proxy,
 			pending: Arc::new(AtomicBool::new(false)),
 			visibility: Arc::new(Mutex::new(None)),
 			visible: Arc::new(AtomicBool::new(initially_visible)),
+			hide_on_blur: Arc::new(AtomicBool::new(hide_on_blur)),
 		}
 	}
 	/// Current logical visibility state of the primary window (updated on
 	/// `show`, `show_at`, `hide`, and `hide_on_blur`).
 	pub fn is_visible(&self) -> bool {
 		self.visible.load(Ordering::Acquire)
+	}
+	/// Enable or disable automatic hiding on `WindowEvent::Focused(false)` at runtime
+	/// (for example, toggling a pinned window state).
+	pub fn set_hide_on_blur(&self, enabled: bool) {
+		self.hide_on_blur.store(enabled, Ordering::Release);
+	}
+	/// Current `hide_on_blur` setting for the primary window.
+	pub fn hide_on_blur(&self) -> bool {
+		self.hide_on_blur.load(Ordering::Acquire)
 	}
 	pub fn wake(&self) -> bool {
 		if self.pending.swap(true, Ordering::AcqRel) {
@@ -416,6 +427,7 @@ pub fn run_dialogs<K: Copy + Eq, R>(
 	let pending = Arc::new(AtomicBool::new(false));
 	let visibility = Arc::new(Mutex::new(None));
 	let visible_flag = Arc::new(AtomicBool::new(shown));
+	let hide_on_blur_flag = Arc::new(AtomicBool::new(options.hide_on_blur));
 	if let Response::Exit(value) = hook(
 		form,
 		&mut router,
@@ -424,6 +436,7 @@ pub fn run_dialogs<K: Copy + Eq, R>(
 			pending: pending.clone(),
 			visibility: visibility.clone(),
 			visible: visible_flag.clone(),
+			hide_on_blur: hide_on_blur_flag.clone(),
 		}),
 	) {
 		while router.close(form).is_some() {}
@@ -449,6 +462,7 @@ pub fn run_dialogs<K: Copy + Eq, R>(
 		pending,
 		visibility,
 		visible_flag,
+		hide_on_blur_flag,
 		shown,
 		committed_shown: shown,
 		focused_since_show: false,
@@ -498,6 +512,7 @@ struct App<'a, K, R, F> {
 	pending: Arc<AtomicBool>,
 	visibility: Arc<Mutex<Option<VisibilityCmd>>>,
 	visible_flag: Arc<AtomicBool>,
+	hide_on_blur_flag: Arc<AtomicBool>,
 	shown: bool,
 	committed_shown: bool,
 	focused_since_show: bool,
@@ -697,7 +712,9 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		if matches!(event, Focused(true)) && self.shown {
 			self.focused_since_show = true;
 		}
-		if matches!(event, Focused(false)) && should_hide_on_blur(self.options.hide_on_blur, self.shown, self.focused_since_show) {
+		if matches!(event, Focused(false))
+			&& should_hide_on_blur(self.hide_on_blur_flag.load(Ordering::Acquire), self.shown, self.focused_since_show)
+		{
 			self.hide_open_window();
 			return Ok(());
 		}
@@ -1124,5 +1141,15 @@ mod tests {
 	fn clipboard_error_is_opaque_std_error() {
 		fn assert_std_error<T: std::fmt::Debug + std::fmt::Display + std::error::Error>() {}
 		assert_std_error::<ClipboardError>();
+	}
+
+	#[test]
+	fn wake_hide_on_blur_flag_toggles_atomically() {
+		let flag = Arc::new(AtomicBool::new(false));
+		assert!(!flag.load(Ordering::Acquire));
+		flag.store(true, Ordering::Release);
+		assert!(should_hide_on_blur(flag.load(Ordering::Acquire), true, true));
+		flag.store(false, Ordering::Release);
+		assert!(!should_hide_on_blur(flag.load(Ordering::Acquire), true, true));
 	}
 }
