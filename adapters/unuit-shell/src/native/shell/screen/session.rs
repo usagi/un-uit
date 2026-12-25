@@ -458,11 +458,11 @@ fn sync<A: Application>(d: &mut Desktop<State<A>, Id>) -> Result<()> {
 				if let Some(on) = s.app.command_enabled(site, r.id, r.name) {
 					let f = page.panes.get(r.group).unwrap();
 					#[cfg(feature = "repeat")]
-					let f = f.prototype();
+					let f = unuit_ui::__shell::prototype(f);
 					if f.enabled(r.id) != on {
 						let form = page.panes.edit(r.group).unwrap();
 						#[cfg(feature = "repeat")]
-						form.enable_slot(r.id, on);
+						unuit_ui::__shell::enable_slot(form, r.id, on);
 						#[cfg(not(feature = "repeat"))]
 						form.set_enabled(r.id, on);
 					}
@@ -501,17 +501,17 @@ fn project(deck: &mut panes::Deck<Id>, b: Binding, value: Data<'_>) -> Result<bo
 	let f = deck.edit(b.group).unwrap();
 	match value {
 		Data::Number(n) => {
-			f.load_number(id, n).map_err(|e| format!("{e:?}"))?;
+			unuit_ui::__shell::load_number(f, id, n).map_err(|e| format!("{e:?}"))?;
 			// A projected value is not an undoable edit in the new transaction.
 			f.field_mut(id).unwrap().clear_history();
 		}
 		Data::Flag(on) => {
-			if !f.load_flag(id, on) {
+			if !unuit_ui::__shell::load_flag(f, id, on) {
 				return Err("not a flag".into());
 			}
 		}
 		Data::Row(key) => {
-			if !f.load_row(id, key) {
+			if !unuit_ui::__shell::load_row(f, id, key) {
 				return Err("row unavailable".into());
 			}
 		}
@@ -1090,7 +1090,7 @@ mod tests {
 		let f = ui.deck.edit(1).unwrap();
 		f.set_active(true);
 		f.focus_on(3);
-		f.load_number(3, 151).unwrap();
+		unuit_ui::__shell::load_number(f, 3, 151).unwrap();
 		f.key(Key::SelectAll, false, false);
 		f.key(Key::Backspace, false, false);
 		assert_eq!(edit.commit(&mut ui, &ver, write, |_| panic!()), Err(DialogError::Invalid(3)));

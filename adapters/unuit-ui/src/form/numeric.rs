@@ -300,6 +300,7 @@ impl<K: Copy + Eq> Form<K> {
 	}
 	#[cfg(feature = "forms")]
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn load_number(&mut self, id: K, value: i64) -> Result<(), NumberError> {
 		let (n, f) = self.parts(id)?;
 		n.validate(value)?;
@@ -375,6 +376,7 @@ impl<K: Copy + Eq> Form<K> {
 		}
 	}
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn sliding(&self) -> Option<K> {
 		let id = self.focus()?;
 		self.number(id)?.preview.as_ref().map(|_| id)

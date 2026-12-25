@@ -293,6 +293,8 @@ pub struct Fonts {
 	bitmap_faces: Vec<color_emoji::BitmapEmojiFace>,
 	digit_em: Option<f32>,
 	runs: VecDeque<Arc<Run>>,
+	#[cfg(feature = "expressive")]
+	pub(crate) poly_scratch: expressive::PolyScratch,
 }
 impl Fonts {
 	/// Create an empty font set for shape-only rendering or tests.
@@ -305,6 +307,8 @@ impl Fonts {
 			bitmap_faces: Vec::new(),
 			digit_em: None,
 			runs: VecDeque::new(),
+			#[cfg(feature = "expressive")]
+			poly_scratch: expressive::PolyScratch::default(),
 		}
 	}
 	#[cfg(test)]
@@ -332,6 +336,8 @@ impl Fonts {
 			bitmap_faces: Vec::new(),
 			digit_em: None,
 			runs: VecDeque::new(),
+			#[cfg(feature = "expressive")]
+			poly_scratch: expressive::PolyScratch::default(),
 		}
 	}
 	pub fn add_fallback(&mut self, font: FontArc) {
@@ -479,6 +485,8 @@ impl Fonts {
 	}
 	pub fn clear(&mut self) {
 		self.runs.clear();
+		#[cfg(feature = "expressive")]
+		self.poly_scratch.clear();
 	}
 	#[cfg(feature = "color-emoji")]
 	fn resolve_cluster(&self, cluster: &str) -> Option<GlyphSource> {

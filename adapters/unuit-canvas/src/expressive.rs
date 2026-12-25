@@ -61,18 +61,265 @@ fn sdf_round_rect(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: [f32;
 	qx.max(0.).hypot(qy.max(0.)) + qx.max(qy).min(0.) - rad
 }
 
-/// Distance and clamped interpolation factor `u` in `[0, 1]` from `(px, py)` to segment `a -> b`.
-fn segment_dist_param(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> (f32, f32) {
-	let vx = bx - ax;
-	let vy = by - ay;
-	let len_sq = vx * vx + vy * vy;
-	let u = if len_sq > 1e-6 {
-		(((px - ax) * vx + (py - ay) * vy) / len_sq).clamp(0., 1.)
-	} else {
-		0.
+#[derive(Clone, Copy)]
+struct PolyCell {
+	stamp: u32,
+	seg: u32,
+	d2: f32,
+	u: f32,
+}
+
+impl PolyCell {
+	const EMPTY: Self = Self {
+		stamp: 0,
+		seg: 0,
+		d2: 0.,
+		u: 0.,
 	};
-	let d = (px - (ax + vx * u)).hypot(py - (ay + vy * u));
-	(d, u)
+}
+
+#[derive(Default)]
+pub(crate) struct PolyScratch {
+	cells: Vec<PolyCell>,
+	stamp: u32,
+	small_streak: u8,
+}
+
+impl PolyScratch {
+	fn begin(&mut self, len: usize) -> (&mut [PolyCell], u32) {
+		if self.cells.capacity() > 1_048_576 && len <= 262_144 {
+			self.small_streak = self.small_streak.saturating_add(1);
+			if self.small_streak >= 8 {
+				self.cells.truncate(len);
+				self.cells.shrink_to_fit();
+				self.small_streak = 0;
+			}
+		} else {
+			self.small_streak = 0;
+		}
+		if self.cells.len() < len {
+			self.cells.resize(len, PolyCell::EMPTY);
+		}
+		self.stamp = self.stamp.wrapping_add(1);
+		if self.stamp == 0 {
+			self.cells.fill(PolyCell::EMPTY);
+			self.stamp = 1;
+		}
+		(&mut self.cells[..len], self.stamp)
+	}
+
+	pub(crate) fn clear(&mut self) {
+		self.cells.clear();
+		self.cells.shrink_to_fit();
+		self.stamp = 0;
+		self.small_streak = 0;
+	}
+}
+
+/// Map a logical interval `[lo, hi]` to a clamped half-open physical pixel span `[p0, p1)`
+/// inside `[clip_lo, clip_hi)` without signed-integer overflow for any finite coordinates.
+fn px_span(lo: f64, hi: f64, scale: f64, clip_lo: usize, clip_hi: usize) -> (usize, usize) {
+	if clip_lo >= clip_hi || !lo.is_finite() || !hi.is_finite() || lo > hi {
+		return (clip_lo, clip_lo);
+	}
+	let c_lo = clip_lo as f64;
+	let c_hi = clip_hi as f64;
+	let lo_px = (lo * scale - 0.5).floor();
+	let hi_px = (hi * scale - 0.5).ceil();
+	if hi_px < c_lo || lo_px >= c_hi {
+		return (clip_lo, clip_lo);
+	}
+	let p0 = lo_px.clamp(c_lo, c_hi) as usize;
+	let p1 = (hi_px.clamp(p0 as f64, c_hi) as usize).saturating_add(1).min(clip_hi);
+	(p0, p1)
+}
+
+/// Clamp the polyline's logical bounding box to the backing surface before clipping
+/// so extreme finite coordinates cannot overflow `max - min` to `INFINITY`.
+fn polyline_clip_bounds(canvas: &Canvas<'_>, points: &[PolyPoint], pad: f32) -> Option<[usize; 4]> {
+	let (w, h, scale) = canvas.geometry();
+	let inv_s = 1.0_f64 / scale as f64;
+	let w_log = w as f64 * inv_s;
+	let h_log = h as f64 * inv_s;
+	let pad64 = pad as f64;
+	let mut min_x = f64::INFINITY;
+	let mut min_y = f64::INFINITY;
+	let mut max_x = f64::NEG_INFINITY;
+	let mut max_y = f64::NEG_INFINITY;
+	for pt in points {
+		min_x = min_x.min(pt.x as f64);
+		min_y = min_y.min(pt.y as f64);
+		max_x = max_x.max(pt.x as f64);
+		max_y = max_y.max(pt.y as f64);
+	}
+	let x0 = (min_x - pad64).max(0.0);
+	let y0 = (min_y - pad64).max(0.0);
+	let x1 = (max_x + pad64).min(w_log);
+	let y1 = (max_y + pad64).min(h_log);
+	if x0 >= x1 || y0 >= y1 {
+		return None;
+	}
+	let [l, t, r, bottom] = canvas.clip(area(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32));
+	(l < r && t < bottom).then_some([l, t, r, bottom])
+}
+
+/// Rasterize nearest-segment squared distance and parameter `u` using exact convex
+/// capsule scanline spans in `f64` geometry and a generation-stamped scratch buffer
+/// (zero per-frame allocations once warmed up and zero full-buffer clears).
+fn rasterize_polyline(
+	points: &[PolyPoint],
+	seg_count: usize,
+	cutoff: f32,
+	scale: f32,
+	clip: [usize; 4],
+	scratch: &mut PolyScratch,
+) -> u32 {
+	let [l, t, r, bottom] = clip;
+	let bw = r - l;
+	let bh = bottom - t;
+	let scale64 = scale as f64;
+	let inv_scale = 1.0_f64 / scale64;
+	let cutoff64 = cutoff as f64;
+	let cutoff_sq = cutoff64 * cutoff64;
+	let min_px_x = (l as f64 + 0.5) * inv_scale;
+	let max_px_x = ((r - 1) as f64 + 0.5) * inv_scale;
+	let (cells, cur_gen) = scratch.begin(bw * bh);
+
+	for i in 0..seg_count {
+		let a = points[i];
+		let b = points[(i + 1) % points.len()];
+		let (ax, ay) = (a.x as f64, a.y as f64);
+		let (bx, by) = (b.x as f64, b.y as f64);
+		if ax.max(bx) + cutoff64 < min_px_x || ax.min(bx) - cutoff64 > max_px_x {
+			continue;
+		}
+		let (y0, y1) = px_span(ay.min(by) - cutoff64, ay.max(by) + cutoff64, scale64, t, bottom);
+		if y0 >= y1 {
+			continue;
+		}
+
+		let vx = bx - ax;
+		let vy = by - ay;
+		let len_sq = vx * vx + vy * vy;
+		let has_span = len_sq > 1e-6;
+		let is_horiz = has_span && vy == 0.0;
+		let is_vert = has_span && vx == 0.0;
+		let (tx, ty, nx, ny, c_line) = if has_span {
+			let len = len_sq.sqrt();
+			let tx = vx / len;
+			let ty = vy / len;
+			let nx = -ty;
+			let ny = tx;
+			// Anchor the signed line offset on whichever endpoint is closer to the origin
+			// so huge symmetric segments like (-1e20, -1e20) -> (1e20, 1e20) avoid cancellation.
+			let c_line = if ax.abs() + ay.abs() <= bx.abs() + by.abs() {
+				ax * nx + ay * ny
+			} else {
+				bx * nx + by * ny
+			};
+			(tx, ty, nx, ny, c_line)
+		} else {
+			(0.0, 0.0, 0.0, 0.0, 0.0)
+		};
+
+		for y in y0..y1 {
+			let py = (y as f64 + 0.5) * inv_scale;
+			let mut x_min = f64::INFINITY;
+			let mut x_max = f64::NEG_INFINITY;
+
+			let day = py - ay;
+			if day.abs() <= cutoff64 {
+				let dx = (cutoff_sq - day * day).max(0.0).sqrt();
+				x_min = x_min.min(ax - dx);
+				x_max = x_max.max(ax + dx);
+			}
+			let dby = py - by;
+			if dby.abs() <= cutoff64 {
+				let dx = (cutoff_sq - dby * dby).max(0.0).sqrt();
+				x_min = x_min.min(bx - dx);
+				x_max = x_max.max(bx + dx);
+			}
+			if has_span {
+				if nx.abs() > 1e-12 {
+					let base = c_line - py * ny;
+					for sign in [-1.0_f64, 1.0_f64] {
+						let ix = (base + sign * cutoff64) / nx;
+						let sa = (ix - ax) * tx + (py - ay) * ty;
+						let sb = (ix - bx) * tx + (py - by) * ty;
+						if sa >= -1e-6 && sb <= 1e-6 {
+							x_min = x_min.min(ix);
+							x_max = x_max.max(ix);
+						}
+					}
+				} else if (py - ay).abs() <= cutoff64 {
+					x_min = x_min.min(ax.min(bx));
+					x_max = x_max.max(ax.max(bx));
+				}
+			}
+			if x_min > x_max {
+				continue;
+			}
+			let (x0, x1) = px_span(x_min, x_max, scale64, l, r);
+			if x0 >= x1 {
+				continue;
+			}
+			let dy_a_dot = day * vy;
+			let dy_b_dot = dby * vy;
+			let row = &mut cells[(y - t) * bw..(y - t + 1) * bw];
+			for x in x0..x1 {
+				let px = (x as f64 + 0.5) * inv_scale;
+				let (d2, u) = if is_horiz {
+					let lo = ax.min(bx);
+					let hi = ax.max(bx);
+					let cx = px.clamp(lo, hi);
+					let dx = px - cx;
+					let dy = py - ay;
+					let u = ((cx - ax) / vx).clamp(0.0, 1.0);
+					(dx * dx + dy * dy, u)
+				} else if is_vert {
+					let lo = ay.min(by);
+					let hi = ay.max(by);
+					let cy = py.clamp(lo, hi);
+					let dx = px - ax;
+					let dy = py - cy;
+					let u = ((cy - ay) / vy).clamp(0.0, 1.0);
+					(dx * dx + dy * dy, u)
+				} else if !has_span {
+					let dx = px - ax;
+					(dx * dx + day * day, 0.0)
+				} else {
+					let dot_a = (px - ax) * vx + dy_a_dot;
+					if dot_a <= 0.0 {
+						let dx = px - ax;
+						(dx * dx + day * day, 0.0)
+					} else {
+						let dot_b = (px - bx) * vx + dy_b_dot;
+						if dot_b >= 0.0 {
+							let dx = px - bx;
+							(dx * dx + dby * dby, 1.0)
+						} else {
+							let d_perp = px * nx + py * ny - c_line;
+							let u = (dot_a / len_sq).clamp(0.0, 1.0);
+							(d_perp * d_perp, u)
+						}
+					}
+				};
+				if d2 < cutoff_sq {
+					let d2_f32 = d2 as f32;
+					let cell = &mut row[x - l];
+					if cell.stamp != cur_gen || d2_f32 < cell.d2 {
+						*cell = PolyCell {
+							stamp: cur_gen,
+							seg: i as u32,
+							d2: d2_f32,
+							u: u as f32,
+						};
+					}
+				}
+			}
+		}
+	}
+	cur_gen
 }
 
 /// Deterministic even-odd ray-casting test for point-in-polygon coverage.
@@ -332,57 +579,41 @@ impl Canvas<'_> {
 		}
 		let half = thickness * 0.5;
 		let pad = half + 1.5 / self.scale;
-		let mut min_x = f32::INFINITY;
-		let mut min_y = f32::INFINITY;
-		let mut max_x = f32::NEG_INFINITY;
-		let mut max_y = f32::NEG_INFINITY;
-		for pt in points {
-			min_x = min_x.min(pt.x);
-			min_y = min_y.min(pt.y);
-			max_x = max_x.max(pt.x);
-			max_y = max_y.max(pt.y);
-		}
-		let bounds = area(min_x - pad, min_y - pad, (max_x - min_x) + pad * 2., (max_y - min_y) + pad * 2.);
-		let [l, t, r, bottom] = self.clip(bounds);
-		if l >= r || t >= bottom {
+		let Some([l, t, r, bottom]) = polyline_clip_bounds(self, points, pad) else {
 			return;
-		}
+		};
 		let seg_count = if closed { points.len() } else { points.len() - 1 };
 		let inv_scale = 1. / self.scale;
 		let cutoff = half + 0.5 * inv_scale;
+		let cur_gen = rasterize_polyline(points, seg_count, cutoff, self.scale, [l, t, r, bottom], &mut self.fonts.poly_scratch);
+		let bw = r - l;
+		let cells = &self.fonts.poly_scratch.cells;
 		for y in t..bottom {
-			let py = (y as f32 + 0.5) * inv_scale;
-			for x in l..r {
-				let px = (x as f32 + 0.5) * inv_scale;
-				let mut best_d = cutoff;
-				let mut best_seg = None;
-				for i in 0..seg_count {
-					let a = points[i];
-					let b = points[(i + 1) % points.len()];
-					let (d, u) = segment_dist_param(px, py, a.x, a.y, b.x, b.y);
-					if d < best_d {
-						best_d = d;
-						best_seg = Some((a, b, u));
-					}
+			let row_cells = &cells[(y - t) * bw..(y - t + 1) * bw];
+			let row_px = &mut self.pixels[y * self.width + l..y * self.width + r];
+			for (cell, p) in row_cells.iter().zip(row_px.iter_mut()) {
+				if cell.stamp != cur_gen {
+					continue;
 				}
-				if let Some((a, b, u)) = best_seg {
-					let cov = (0.5 - (best_d - half) * self.scale).clamp(0., 1.);
-					let aa = a.alpha.clamp(0., 1.);
-					let ba = b.alpha.clamp(0., 1.);
-					let alpha = (aa + (ba - aa) * u) * cov;
-					if alpha > 0. {
-						let cr = (((a.color >> 16) & 255) as f32 + (((b.color >> 16) & 255) as f32 - ((a.color >> 16) & 255) as f32) * u)
-							.round()
-							.clamp(0., 255.) as u32;
-						let cg = (((a.color >> 8) & 255) as f32 + (((b.color >> 8) & 255) as f32 - ((a.color >> 8) & 255) as f32) * u)
-							.round()
-							.clamp(0., 255.) as u32;
-						let cb = ((a.color & 255) as f32 + ((b.color & 255) as f32 - (a.color & 255) as f32) * u)
-							.round()
-							.clamp(0., 255.) as u32;
-						let p = &mut self.pixels[y * self.width + x];
-						*p = blend(*p, (cr << 16) | (cg << 8) | cb, alpha);
-					}
+				let best_d = cell.d2.sqrt();
+				let a = points[cell.seg as usize];
+				let b = points[(cell.seg as usize + 1) % points.len()];
+				let u = cell.u;
+				let cov = (0.5 - (best_d - half) * self.scale).clamp(0., 1.);
+				let aa = a.alpha.clamp(0., 1.);
+				let ba = b.alpha.clamp(0., 1.);
+				let alpha = (aa + (ba - aa) * u) * cov;
+				if alpha > 0. {
+					let cr = (((a.color >> 16) & 255) as f32 + (((b.color >> 16) & 255) as f32 - ((a.color >> 16) & 255) as f32) * u)
+						.round()
+						.clamp(0., 255.) as u32;
+					let cg = (((a.color >> 8) & 255) as f32 + (((b.color >> 8) & 255) as f32 - ((a.color >> 8) & 255) as f32) * u)
+						.round()
+						.clamp(0., 255.) as u32;
+					let cb = ((a.color & 255) as f32 + ((b.color & 255) as f32 - (a.color & 255) as f32) * u)
+						.round()
+						.clamp(0., 255.) as u32;
+					*p = blend(*p, (cr << 16) | (cg << 8) | cb, alpha);
 				}
 			}
 		}
@@ -399,57 +630,40 @@ impl Canvas<'_> {
 			return;
 		}
 		let pad = radius + 1. / self.scale;
-		let mut min_x = f32::INFINITY;
-		let mut min_y = f32::INFINITY;
-		let mut max_x = f32::NEG_INFINITY;
-		let mut max_y = f32::NEG_INFINITY;
-		for pt in points {
-			min_x = min_x.min(pt.x);
-			min_y = min_y.min(pt.y);
-			max_x = max_x.max(pt.x);
-			max_y = max_y.max(pt.y);
-		}
-		let bounds = area(min_x - pad, min_y - pad, (max_x - min_x) + pad * 2., (max_y - min_y) + pad * 2.);
-		let [l, t, r, bottom] = self.clip(bounds);
-		if l >= r || t >= bottom {
+		let Some([l, t, r, bottom]) = polyline_clip_bounds(self, points, pad) else {
 			return;
-		}
+		};
 		let seg_count = if closed { points.len() } else { points.len() - 1 };
-		let inv_scale = 1. / self.scale;
 		let inv_r = 1. / radius;
+		let cur_gen = rasterize_polyline(points, seg_count, radius, self.scale, [l, t, r, bottom], &mut self.fonts.poly_scratch);
+		let bw = r - l;
+		let cells = &self.fonts.poly_scratch.cells;
 		for y in t..bottom {
-			let py = (y as f32 + 0.5) * inv_scale;
-			for x in l..r {
-				let px = (x as f32 + 0.5) * inv_scale;
-				let mut best_d = radius;
-				let mut best_seg = None;
-				for i in 0..seg_count {
-					let a = points[i];
-					let b = points[(i + 1) % points.len()];
-					let (d, u) = segment_dist_param(px, py, a.x, a.y, b.x, b.y);
-					if d < best_d {
-						best_d = d;
-						best_seg = Some((a, b, u));
-					}
+			let row_cells = &cells[(y - t) * bw..(y - t + 1) * bw];
+			let row_px = &mut self.pixels[y * self.width + l..y * self.width + r];
+			for (cell, p) in row_cells.iter().zip(row_px.iter_mut()) {
+				if cell.stamp != cur_gen {
+					continue;
 				}
-				if let Some((a, b, u)) = best_seg {
-					let f = (1. - best_d * inv_r).clamp(0., 1.);
-					let aa = a.alpha.clamp(0., 1.);
-					let ba = b.alpha.clamp(0., 1.);
-					let weight = f * f * (aa + (ba - aa) * u) * intensity;
-					if weight > 0. {
-						let cr = (((a.color >> 16) & 255) as f32 + (((b.color >> 16) & 255) as f32 - ((a.color >> 16) & 255) as f32) * u)
-							.round()
-							.clamp(0., 255.) as u32;
-						let cg = (((a.color >> 8) & 255) as f32 + (((b.color >> 8) & 255) as f32 - ((a.color >> 8) & 255) as f32) * u)
-							.round()
-							.clamp(0., 255.) as u32;
-						let cb = ((a.color & 255) as f32 + ((b.color & 255) as f32 - (a.color & 255) as f32) * u)
-							.round()
-							.clamp(0., 255.) as u32;
-						let p = &mut self.pixels[y * self.width + x];
-						*p = blend_add(*p, (cr << 16) | (cg << 8) | cb, weight);
-					}
+				let best_d = cell.d2.sqrt();
+				let a = points[cell.seg as usize];
+				let b = points[(cell.seg as usize + 1) % points.len()];
+				let u = cell.u;
+				let f = (1. - best_d * inv_r).clamp(0., 1.);
+				let aa = a.alpha.clamp(0., 1.);
+				let ba = b.alpha.clamp(0., 1.);
+				let weight = f * f * (aa + (ba - aa) * u) * intensity;
+				if weight > 0. {
+					let cr = (((a.color >> 16) & 255) as f32 + (((b.color >> 16) & 255) as f32 - ((a.color >> 16) & 255) as f32) * u)
+						.round()
+						.clamp(0., 255.) as u32;
+					let cg = (((a.color >> 8) & 255) as f32 + (((b.color >> 8) & 255) as f32 - ((a.color >> 8) & 255) as f32) * u)
+						.round()
+						.clamp(0., 255.) as u32;
+					let cb = ((a.color & 255) as f32 + ((b.color & 255) as f32 - (a.color & 255) as f32) * u)
+						.round()
+						.clamp(0., 255.) as u32;
+					*p = blend_add(*p, (cr << 16) | (cg << 8) | cb, weight);
 				}
 			}
 		}
@@ -536,6 +750,426 @@ mod tests {
 
 	fn empty_fonts() -> Fonts {
 		Fonts::empty_for_test()
+	}
+
+	fn ref_segment_dist_param(px: f64, py: f64, ax: f32, ay: f32, bx: f32, by: f32) -> (f32, f32) {
+		let (ax, ay, bx, by) = (ax as f64, ay as f64, bx as f64, by as f64);
+		let vx = bx - ax;
+		let vy = by - ay;
+		let len_sq = vx * vx + vy * vy;
+		let raw_u = if len_sq > 1e-6 {
+			((px - ax) * vx + (py - ay) * vy) / len_sq
+		} else {
+			0.
+		};
+		let (cx, cy, u) = if raw_u <= 0. {
+			(ax, ay, 0.)
+		} else if raw_u >= 1. {
+			(bx, by, 1.)
+		} else {
+			(ax + vx * raw_u, ay + vy * raw_u, raw_u)
+		};
+		let d = (px - cx).hypot(py - cy);
+		(d as f32, u as f32)
+	}
+
+	fn ref_polyline_alpha(pixels: &mut [u32], width: usize, scale: f32, clip: [usize; 4], points: &[PolyPoint], thickness: f32, closed: bool) {
+		let [l, t, r, bottom] = clip;
+		let half = thickness * 0.5;
+		let seg_count = if closed { points.len() } else { points.len() - 1 };
+		let inv_scale = 1.0_f64 / scale as f64;
+		let cutoff = half + 0.5 / scale;
+		for y in t..bottom {
+			let py = (y as f64 + 0.5) * inv_scale;
+			for x in l..r {
+				let px = (x as f64 + 0.5) * inv_scale;
+				let mut best_d = cutoff;
+				let mut best_seg = None;
+				for i in 0..seg_count {
+					let a = points[i];
+					let b = points[(i + 1) % points.len()];
+					let (d, u) = ref_segment_dist_param(px, py, a.x, a.y, b.x, b.y);
+					if d < best_d {
+						best_d = d;
+						best_seg = Some((a, b, u));
+					}
+				}
+				if let Some((a, b, u)) = best_seg {
+					let cov = (0.5 - (best_d - half) * scale).clamp(0., 1.);
+					let aa = a.alpha.clamp(0., 1.);
+					let ba = b.alpha.clamp(0., 1.);
+					let alpha = (aa + (ba - aa) * u) * cov;
+					if alpha > 0. {
+						let cr = (((a.color >> 16) & 255) as f32 + (((b.color >> 16) & 255) as f32 - ((a.color >> 16) & 255) as f32) * u)
+							.round()
+							.clamp(0., 255.) as u32;
+						let cg = (((a.color >> 8) & 255) as f32 + (((b.color >> 8) & 255) as f32 - ((a.color >> 8) & 255) as f32) * u)
+							.round()
+							.clamp(0., 255.) as u32;
+						let cb = ((a.color & 255) as f32 + ((b.color & 255) as f32 - (a.color & 255) as f32) * u)
+							.round()
+							.clamp(0., 255.) as u32;
+						let p = &mut pixels[y * width + x];
+						*p = blend(*p, (cr << 16) | (cg << 8) | cb, alpha);
+					}
+				}
+			}
+		}
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn ref_polyline_additive(
+		pixels: &mut [u32],
+		width: usize,
+		scale: f32,
+		clip: [usize; 4],
+		points: &[PolyPoint],
+		radius: f32,
+		intensity: f32,
+		closed: bool,
+	) {
+		let [l, t, r, bottom] = clip;
+		let seg_count = if closed { points.len() } else { points.len() - 1 };
+		let inv_scale = 1.0_f64 / scale as f64;
+		let inv_r = 1. / radius;
+		for y in t..bottom {
+			let py = (y as f64 + 0.5) * inv_scale;
+			for x in l..r {
+				let px = (x as f64 + 0.5) * inv_scale;
+				let mut best_d = radius;
+				let mut best_seg = None;
+				for i in 0..seg_count {
+					let a = points[i];
+					let b = points[(i + 1) % points.len()];
+					let (d, u) = ref_segment_dist_param(px, py, a.x, a.y, b.x, b.y);
+					if d < best_d {
+						best_d = d;
+						best_seg = Some((a, b, u));
+					}
+				}
+				if let Some((a, b, u)) = best_seg {
+					let f = (1. - best_d * inv_r).clamp(0., 1.);
+					let aa = a.alpha.clamp(0., 1.);
+					let ba = b.alpha.clamp(0., 1.);
+					let weight = f * f * (aa + (ba - aa) * u) * intensity;
+					if weight > 0. {
+						let cr = (((a.color >> 16) & 255) as f32 + (((b.color >> 16) & 255) as f32 - ((a.color >> 16) & 255) as f32) * u)
+							.round()
+							.clamp(0., 255.) as u32;
+						let cg = (((a.color >> 8) & 255) as f32 + (((b.color >> 8) & 255) as f32 - ((a.color >> 8) & 255) as f32) * u)
+							.round()
+							.clamp(0., 255.) as u32;
+						let cb = ((a.color & 255) as f32 + ((b.color & 255) as f32 - (a.color & 255) as f32) * u)
+							.round()
+							.clamp(0., 255.) as u32;
+						let p = &mut pixels[y * width + x];
+						*p = blend_add(*p, (cr << 16) | (cg << 8) | cb, weight);
+					}
+				}
+			}
+		}
+	}
+
+	fn max_channel_diff(a: u32, b: u32) -> u32 {
+		let dr = ((a >> 16) & 255).abs_diff((b >> 16) & 255);
+		let dg = ((a >> 8) & 255).abs_diff((b >> 8) & 255);
+		let db = (a & 255).abs_diff(b & 255);
+		dr.max(dg).max(db)
+	}
+
+	#[test]
+	fn polyline_handles_large_coords_extreme_span_crossing_tie_and_clear() {
+		let mut fonts = empty_fonts();
+
+		// 1. Astra counterexample: (-16777216.0, 0.5) -> (1.4, 0.5) at scale 1.0.
+		let large = [
+			PolyPoint {
+				x: -16_777_216.0,
+				y: 0.5,
+				color: 0xffffff,
+				alpha: 1.,
+			},
+			PolyPoint {
+				x: 1.4,
+				y: 0.5,
+				color: 0xffffff,
+				alpha: 1.,
+			},
+		];
+		let mut full_a = vec![0x000000; 8 * 4];
+		let mut part_a = vec![0x000000; 8 * 4];
+		Canvas::new(&mut full_a, 8, 1., &mut fonts)
+			.unwrap()
+			.polyline_alpha(&large, 0.8, false);
+		Canvas::new(&mut part_a, 8, 1., &mut fonts)
+			.unwrap()
+			.clipped(area(2., 0., 6., 4.), |c| c.polyline_alpha(&large, 0.8, false))
+			.unwrap();
+		assert_eq!(part_a[2], full_a[2], "alpha full vs partial mismatch at (2,0)");
+
+		let mut full_d = vec![0x000000; 8 * 4];
+		let mut part_d = vec![0x000000; 8 * 4];
+		Canvas::new(&mut full_d, 8, 1., &mut fonts)
+			.unwrap()
+			.polyline_additive(&large, 0.9, 1., false);
+		Canvas::new(&mut part_d, 8, 1., &mut fonts)
+			.unwrap()
+			.clipped(area(2., 0., 6., 4.), |c| c.polyline_additive(&large, 0.9, 1., false))
+			.unwrap();
+		assert_eq!(part_d[2], full_d[2], "additive full vs partial mismatch at (2,0)");
+
+		// 2. Extreme finite coordinates crossing canvas must not panic or drop visible pixels.
+		let extreme = [
+			PolyPoint {
+				x: -1.0e20,
+				y: 10.5,
+				color: 0x00ff00,
+				alpha: 1.,
+			},
+			PolyPoint {
+				x: 1.0e20,
+				y: 10.5,
+				color: 0x00ff00,
+				alpha: 1.,
+			},
+		];
+		let mut full_e = vec![0x000000; 24 * 24];
+		let mut part_e = vec![0x000000; 24 * 24];
+		Canvas::new(&mut full_e, 24, 1., &mut fonts)
+			.unwrap()
+			.polyline_alpha(&extreme, 2., false);
+		Canvas::new(&mut part_e, 24, 1., &mut fonts)
+			.unwrap()
+			.clipped(area(6., 6., 10., 10.), |c| c.polyline_alpha(&extreme, 2., false))
+			.unwrap();
+		assert_eq!(full_e[10 * 24 + 10], 0x00ff00);
+		for y in 6..16 {
+			for x in 6..16 {
+				assert_eq!(part_e[y * 24 + x], full_e[y * 24 + x]);
+			}
+		}
+
+		// 2b. Astra diagonal counterexample: (-1e20, -1e20) -> (1e20, 1e20) and reversed.
+		for diag in [
+			[
+				PolyPoint {
+					x: -1.0e20,
+					y: -1.0e20,
+					color: 0x00ff00,
+					alpha: 1.,
+				},
+				PolyPoint {
+					x: 1.0e20,
+					y: 1.0e20,
+					color: 0x00ff00,
+					alpha: 1.,
+				},
+			],
+			[
+				PolyPoint {
+					x: 1.0e20,
+					y: 1.0e20,
+					color: 0x00ff00,
+					alpha: 1.,
+				},
+				PolyPoint {
+					x: -1.0e20,
+					y: -1.0e20,
+					color: 0x00ff00,
+					alpha: 1.,
+				},
+			],
+		] {
+			let mut fd = vec![0x000000; 24 * 24];
+			let mut pd = vec![0x000000; 24 * 24];
+			Canvas::new(&mut fd, 24, 1., &mut fonts)
+				.unwrap()
+				.polyline_alpha(&diag, 2., false);
+			Canvas::new(&mut pd, 24, 1., &mut fonts)
+				.unwrap()
+				.clipped(area(6., 6., 10., 10.), |c| c.polyline_alpha(&diag, 2., false))
+				.unwrap();
+			assert_eq!(fd[10 * 24 + 10], 0x00ff00, "diagonal ±1e20 must paint (10,10)");
+			for y in 6..16 {
+				for x in 6..16 {
+					assert_eq!(pd[y * 24 + x], fd[y * 24 + x]);
+				}
+			}
+		}
+
+		// 3. Exact crossing tie-break: first segment (red) wins over later segment (blue).
+		let cross = [
+			PolyPoint {
+				x: -0.5,
+				y: 2.5,
+				color: 0xff0000,
+				alpha: 1.,
+			},
+			PolyPoint {
+				x: 4.5,
+				y: 2.5,
+				color: 0xff0000,
+				alpha: 1.,
+			},
+			PolyPoint {
+				x: 1.5,
+				y: 0.5,
+				color: 0x0000ff,
+				alpha: 1.,
+			},
+			PolyPoint {
+				x: 1.5,
+				y: 4.5,
+				color: 0x0000ff,
+				alpha: 1.,
+			},
+		];
+		let mut cross_px = vec![0x000000; 6 * 6];
+		Canvas::new(&mut cross_px, 6, 1., &mut fonts)
+			.unwrap()
+			.polyline_alpha(&cross, 1., false);
+		assert_eq!(cross_px[2 * 6 + 1], 0xff0000, "first segment must win exact tie");
+
+		// 4. Fonts::clear() releases scratch buffer memory.
+		assert!(fonts.poly_scratch.cells.capacity() > 0);
+		fonts.clear();
+		assert_eq!(fonts.poly_scratch.cells.capacity(), 0);
+	}
+
+	#[test]
+	fn polyline_scanline_matches_bruteforce_oracle() {
+		let bg = 0x0b1018;
+		let smooth: Vec<PolyPoint> = (0..48)
+			.map(|i| {
+				let t = i as f32 / 47.;
+				PolyPoint {
+					x: 6. + t * 68.,
+					y: 30. + 22. * (t * std::f32::consts::TAU * 2.5).sin(),
+					color: (((60. + 180. * t) as u32) << 16) | (((220. - 100. * t) as u32) << 8) | 0xff,
+					alpha: 0.3 + 0.7 * (t * std::f32::consts::PI).sin(),
+				}
+			})
+			.collect();
+		let degenerate = [
+			PolyPoint {
+				x: 10.,
+				y: 10.,
+				color: 0xff4040,
+				alpha: 1.,
+			},
+			PolyPoint {
+				x: 10.,
+				y: 10.,
+				color: 0x40ff40,
+				alpha: 0.8,
+			},
+			PolyPoint {
+				x: 40.,
+				y: 10.,
+				color: 0x4040ff,
+				alpha: 0.9,
+			},
+			PolyPoint {
+				x: 40.,
+				y: 40.,
+				color: 0xffff40,
+				alpha: 0.7,
+			},
+			PolyPoint {
+				x: 15.,
+				y: 35.,
+				color: 0x40ffff,
+				alpha: 1.,
+			},
+		];
+		let mut state: u64 = 0x1234_5678_9abc_def0;
+		let mut next_f32 = || -> f32 {
+			state ^= state << 13;
+			state ^= state >> 7;
+			state ^= state << 17;
+			(state >> 40) as f32 / ((1u64 << 24) as f32)
+		};
+		let chaotic: Vec<PolyPoint> = (0..60)
+			.map(|_| PolyPoint {
+				x: 4. + next_f32() * 72.,
+				y: 4. + next_f32() * 52.,
+				color: (((next_f32() * 255.) as u32) << 16) | (((next_f32() * 255.) as u32) << 8) | ((next_f32() * 255.) as u32),
+				alpha: 0.25 + 0.75 * next_f32(),
+			})
+			.collect();
+		let cases: &[(&str, &[PolyPoint], bool)] = &[
+			("smooth_open", &smooth, false),
+			("smooth_closed", &smooth, true),
+			("degenerate_open", &degenerate, false),
+			("degenerate_closed", &degenerate, true),
+			("chaotic_open", &chaotic, false),
+			("chaotic_closed", &chaotic, true),
+		];
+		let mut fonts = empty_fonts();
+		for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+			let w = (80. * scale).ceil() as usize;
+			let h = (60. * scale).ceil() as usize;
+			let clip_bounds = area(11.3, 8.7, 51.4, 39.2);
+			let clips = [None, Some(clip_bounds)];
+			for &(name, pts, closed) in cases {
+				for &clip_opt in &clips {
+					let (l, t, r, bt) = match clip_opt {
+						Some(b) => (
+							((b.x * scale).round() as usize).min(w),
+							((b.y * scale).round() as usize).min(h),
+							((b.right() * scale).round() as usize).min(w),
+							((b.bottom() * scale).round() as usize).min(h),
+						),
+						None => (0, 0, w, h),
+					};
+					// polyline_alpha
+					let mut got_a = vec![bg; w * h];
+					let mut exp_a = vec![bg; w * h];
+					{
+						let mut c = Canvas::new(&mut got_a, w, scale, &mut fonts).unwrap();
+						if let Some(cb) = clip_opt {
+							c.clipped(cb, |c| c.polyline_alpha(pts, 2.2, closed)).unwrap();
+						} else {
+							c.polyline_alpha(pts, 2.2, closed);
+						}
+					}
+					ref_polyline_alpha(&mut exp_a, w, scale, [l, t, r, bt], pts, 2.2, closed);
+					for i in 0..w * h {
+						assert!(
+							max_channel_diff(got_a[i], exp_a[i]) <= 1,
+							"alpha {name} scale={scale} clip={clip_opt:?} px=({},{}) got={:#08x} exp={:#08x}",
+							i % w,
+							i / w,
+							got_a[i],
+							exp_a[i]
+						);
+					}
+
+					// polyline_additive
+					let mut got_d = vec![bg; w * h];
+					let mut exp_d = vec![bg; w * h];
+					{
+						let mut c = Canvas::new(&mut got_d, w, scale, &mut fonts).unwrap();
+						if let Some(cb) = clip_opt {
+							c.clipped(cb, |c| c.polyline_additive(pts, 4.5, 0.9, closed)).unwrap();
+						} else {
+							c.polyline_additive(pts, 4.5, 0.9, closed);
+						}
+					}
+					ref_polyline_additive(&mut exp_d, w, scale, [l, t, r, bt], pts, 4.5, 0.9, closed);
+					for i in 0..w * h {
+						assert!(
+							max_channel_diff(got_d[i], exp_d[i]) <= 1,
+							"add {name} scale={scale} clip={clip_opt:?} px=({},{}) got={:#08x} exp={:#08x}",
+							i % w,
+							i / w,
+							got_d[i],
+							exp_d[i]
+						);
+					}
+				}
+			}
+		}
 	}
 
 	#[test]
@@ -899,6 +1533,96 @@ mod tests {
 				}
 			}
 			assert_eq!(partial[0], 0x080c14);
+		}
+	}
+
+	#[test]
+	fn all_primitives_match_partial_repaint_across_five_scales() {
+		let bg = 0x0c1118;
+		let poly = [
+			PolyPoint {
+				x: 10.,
+				y: 52.,
+				color: 0x4fd6c4,
+				alpha: 0.9,
+			},
+			PolyPoint {
+				x: 42.,
+				y: 26.,
+				color: 0xffd060,
+				alpha: 0.85,
+			},
+			PolyPoint {
+				x: 78.,
+				y: 56.,
+				color: 0xff6b8b,
+				alpha: 0.75,
+			},
+			PolyPoint {
+				x: 108.,
+				y: 28.,
+				color: 0x6ea8ff,
+				alpha: 0.95,
+			},
+		];
+		let star = [
+			[60., 16.],
+			[66., 32.],
+			[82., 34.],
+			[70., 44.],
+			[74., 60.],
+			[60., 51.],
+			[46., 60.],
+			[50., 44.],
+			[38., 34.],
+			[54., 32.],
+		];
+		let draw_scene = |c: &mut Canvas<'_>| {
+			c.rect(area(6., 6., 40., 28.), 6., 0x1c2838, 0.);
+			c.rect_gradient(area(52., 8., 60., 22.), 5., 0x223344, 0x3a5a78, 45., 0.9);
+			c.circle(24., 46., 14., 0x3f88c5, 0.85, 0.);
+			c.rect_radii_alpha(area(12., 12., 36., 24.), [0., 10., 4., 10.], 0x26384d, 0.9, 0.);
+			c.rect_radii_alpha(area(12., 12., 36., 24.), [0., 10., 4., 10.], 0x6fe4cc, 1., 1.5);
+			c.rect_radii_gradient(area(54., 14., 54., 30.), [12., 0., 12., 4.], 0x182538, 0x456080, 135., 0.85);
+			c.glow_radii(area(20., 22., 30., 18.), [4., 8., 2., 6.], 8., 0x6fe4cc, 0.45);
+			c.radial_gradient(64., 42., 34., 22., 0x3090ff, 0.5, 0x102030, 0.);
+			c.polygon_alpha(&star, 0xffc857, 0.55);
+			c.polyline_alpha(&poly, 2.5, false);
+			c.polyline_additive(&poly, 6., 0.8, true);
+			c.glow_disc_additive(78., 56., 14., 0xff80a0, 0.9);
+		};
+		let clips = [
+			area(0., 0., 48., 40.),
+			area(31.3, 19.7, 51.4, 34.6),
+			area(64., 28., 46., 38.),
+			area(14.5, 36.2, 60., 28.),
+		];
+		let mut fonts = empty_fonts();
+		for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+			let w = (120. * scale).ceil() as usize;
+			let h = (80. * scale).ceil() as usize;
+			let mut full = vec![bg; w * h];
+			{
+				let mut c = Canvas::new(&mut full, w, scale, &mut fonts).unwrap();
+				draw_scene(&mut c);
+			}
+			for clip in clips {
+				let mut partial = vec![bg; w * h];
+				{
+					let mut c = Canvas::new(&mut partial, w, scale, &mut fonts).unwrap();
+					c.clipped(clip, |c| draw_scene(c)).unwrap();
+				}
+				let l = ((clip.x * scale).round() as usize).min(w);
+				let t = ((clip.y * scale).round() as usize).min(h);
+				let r = ((clip.right() * scale).round() as usize).min(w);
+				let bt = ((clip.bottom() * scale).round() as usize).min(h);
+				for y in 0..h {
+					for x in 0..w {
+						let expected = if x >= l && x < r && y >= t && y < bt { full[y * w + x] } else { bg };
+						assert_eq!(partial[y * w + x], expected, "scale {scale} clip {clip:?} mismatch at ({x},{y})");
+					}
+				}
+			}
 		}
 	}
 }

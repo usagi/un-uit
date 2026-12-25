@@ -241,6 +241,71 @@ impl TabSheetLayout {
 	}
 }
 
+/// Keyboard navigation step for a tab strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabNav {
+	Prev,
+	Next,
+	First,
+	Last,
+}
+
+/// Resolve the next enabled tab index for `nav`, wrapping for `Prev`/`Next`.
+/// Returns `None` if `count == 0` or no tab is enabled.
+pub fn navigate(count: usize, current: Option<usize>, nav: TabNav, mut enabled: impl FnMut(usize) -> bool) -> Option<usize> {
+	if count == 0 {
+		return None;
+	}
+	match nav {
+		TabNav::First => (0..count).find(|&i| enabled(i)),
+		TabNav::Last => (0..count).rev().find(|&i| enabled(i)),
+		TabNav::Next => {
+			let start = match current {
+				Some(i) if i < count => (i + 1) % count,
+				_ => 0,
+			};
+			(0..count).map(|step| (start + step) % count).find(|&i| enabled(i))
+		}
+		TabNav::Prev => {
+			let start = match current {
+				Some(i) if i < count => (i + count - 1) % count,
+				_ => count - 1,
+			};
+			(0..count).map(|step| (start + count - step) % count).find(|&i| enabled(i))
+		}
+	}
+}
+
+/// Optional status flags for a tab ear (unsaved changes and disabled state).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct TabBadge {
+	pub dirty: bool,
+	pub disabled: bool,
+}
+
+/// Centered indicator dot bounds placed near the right edge of `ear.label`.
+pub fn dirty_dot_bounds(ear: &TabEar, diameter: f32) -> Bounds {
+	let d = if diameter.is_finite() && diameter > 0. {
+		diameter.min(ear.label.w.max(0.)).min(ear.label.h.max(0.))
+	} else {
+		0.
+	};
+	let pad = 8.0_f32.min(((ear.label.w - d) * 0.5).max(0.));
+	let x = (ear.label.right() - pad - d).max(ear.label.x);
+	let y = ear.label.y + (ear.label.h - d) * 0.5;
+	area(x, y, d, d)
+}
+
+/// Paint a 6×6 unsaved-changes indicator dot inside `ear.label` using caller-supplied `color`.
+#[cfg(feature = "expressive")]
+pub fn paint_dirty_dot(canvas: &mut crate::software::Canvas<'_>, ear: &TabEar, color: u32) {
+	let dot = dirty_dot_bounds(ear, 6.);
+	if dot.w > 0. && dot.h > 0. {
+		let r = dot.w * 0.5;
+		canvas.rect_radii_alpha(dot, [r; 4], color, 1., 0.);
+	}
+}
+
 /// Visual state for an inactive tab ear.
 #[cfg(feature = "expressive")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -462,5 +527,28 @@ mod tests {
 			}
 			assert_eq!(partial[0], bg);
 		}
+	}
+
+	#[test]
+	fn navigate_skips_disabled_and_wraps() {
+		let en = |i: usize| matches!(i, 1 | 3);
+		assert_eq!(navigate(0, None, TabNav::First, en), None);
+		assert_eq!(navigate(4, None, TabNav::First, |_| false), None);
+		assert_eq!(navigate(4, None, TabNav::First, en), Some(1));
+		assert_eq!(navigate(4, None, TabNav::Last, en), Some(3));
+		assert_eq!(navigate(4, None, TabNav::Next, en), Some(1));
+		assert_eq!(navigate(4, None, TabNav::Prev, en), Some(3));
+		assert_eq!(navigate(4, Some(1), TabNav::Next, en), Some(3));
+		assert_eq!(navigate(4, Some(3), TabNav::Next, en), Some(1));
+		assert_eq!(navigate(4, Some(1), TabNav::Prev, en), Some(3));
+		assert_eq!(navigate(4, Some(3), TabNav::Prev, en), Some(1));
+		assert_eq!(navigate(4, Some(2), TabNav::Next, en), Some(3));
+
+		let layout = TabSheetLayout::compute(area(0., 0., 300., 160.), 3, Some(0), TabSheetSpec::default()).unwrap();
+		let dot = dirty_dot_bounds(&layout.ears()[0], 6.);
+		assert_eq!(dot.w, 6.);
+		assert_eq!(dot.h, 6.);
+		assert!(dot.right() <= layout.ears()[0].label.right());
+		assert!(dot.x >= layout.ears()[0].label.x);
 	}
 }

@@ -4,7 +4,7 @@ use softbuffer::Context;
 use std::{
 	rc::Rc,
 	sync::{
-		Arc,
+		Arc, Mutex,
 		atomic::{AtomicBool, Ordering},
 	},
 };
@@ -20,7 +20,7 @@ use unuit_ui::{
 use unuit_ui::{Mode, standard::Surface};
 use winit::{
 	application::ApplicationHandler,
-	dpi::LogicalSize,
+	dpi::{LogicalSize, PhysicalPosition},
 	event::{KeyEvent, WindowEvent},
 	event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
 	keyboard::ModifiersState,
@@ -42,6 +42,21 @@ pub struct WindowPlacement {
 	pub scale_factor: f64,
 }
 type PlacementHook = Box<dyn FnMut(WindowPlacement)>;
+type WindowCreatedHook = Box<dyn Fn(&Window)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VisibilityCmd {
+	Show { position: Option<(i32, i32)> },
+	Hide,
+}
+
+fn store_visibility_cmd(slot: &Mutex<Option<VisibilityCmd>>, cmd: VisibilityCmd) {
+	*slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cmd);
+}
+
+fn take_visibility_cmd(slot: &Mutex<Option<VisibilityCmd>>) -> Option<VisibilityCmd> {
+	slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
 
 #[derive(Default)]
 struct PlacementTracker {
@@ -85,6 +100,22 @@ impl PlacementTracker {
 	}
 }
 
+fn should_hide_on_blur(hide_on_blur: bool, shown: bool, focused_since_show: bool) -> bool {
+	hide_on_blur && shown && focused_since_show
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_wayland_display(events: &ActiveEventLoop) -> bool {
+	use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+	events
+		.display_handle()
+		.is_ok_and(|h| matches!(h.as_raw(), RawDisplayHandle::Wayland(_)))
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn is_wayland_display(_events: &ActiveEventLoop) -> bool {
+	false
+}
+
 pub struct Options<K> {
 	pub attributes: WindowAttributes,
 	/// Minimum content width, in logical pixels. Height follows the declarations.
@@ -95,6 +126,8 @@ pub struct Options<K> {
 	pub presented: Option<fn(u64)>,
 	pub style: PanelStyle<K>,
 	placement_exit: Option<PlacementHook>,
+	hide_on_blur: bool,
+	window_created: Option<WindowCreatedHook>,
 }
 impl<K> Options<K> {
 	pub fn new(title: &str, width: u32) -> Self {
@@ -106,6 +139,8 @@ impl<K> Options<K> {
 			presented: None,
 			style: PanelStyle::default(),
 			placement_exit: None,
+			hide_on_blur: false,
+			window_created: None,
 		}
 	}
 	/// Register a callback invoked once on window exit or suspension with the last
@@ -114,22 +149,48 @@ impl<K> Options<K> {
 		self.placement_exit = Some(Box::new(hook));
 		self
 	}
+	/// Automatically hide the window on `WindowEvent::Focused(false)` without
+	/// scheduling redraws. Designed for resident tray-popup windows.
+	/// On Wayland (where `set_visible(false)` is a no-op), hides by cleanly
+	/// destroying the native surface and recreating it on the next `show()` /
+	/// `show_at()` while keeping the event loop resident.
+	pub fn hide_on_blur(mut self, enabled: bool) -> Self {
+		self.hide_on_blur = enabled;
+		self
+	}
+	/// Register a callback invoked immediately after the native window is created
+	/// and before the initial redraw. Provides safe access to `&winit::window::Window`
+	/// (for example, OS-specific styling via `HasWindowHandle`) without leaving
+	/// `#![forbid(unsafe_code)]` inside `unuit-shell`.
+	/// Note: on Wayland, hiding destroys the native surface, so this hook runs
+	/// again each time the window is recreated on `show()` / `show_at()`.
+	pub fn on_window_created(mut self, hook: impl Fn(&Window) + 'static) -> Self {
+		self.window_created = Some(Box::new(hook));
+		self
+	}
 }
 /// Publish changes in host-owned storage before notifying. Notifications coalesce.
 #[derive(Clone)]
 pub struct Wake {
 	proxy: EventLoopProxy<()>,
 	pending: Arc<AtomicBool>,
-	front: Arc<AtomicBool>,
+	visibility: Arc<Mutex<Option<VisibilityCmd>>>,
+	visible: Arc<AtomicBool>,
 }
 impl Wake {
 	#[cfg(feature = "desktop")]
-	pub(crate) fn new(proxy: EventLoopProxy<()>) -> Self {
+	pub(crate) fn new(proxy: EventLoopProxy<()>, initially_visible: bool) -> Self {
 		Self {
 			proxy,
 			pending: Arc::new(AtomicBool::new(false)),
-			front: Arc::new(AtomicBool::new(false)),
+			visibility: Arc::new(Mutex::new(None)),
+			visible: Arc::new(AtomicBool::new(initially_visible)),
 		}
+	}
+	/// Current logical visibility state of the primary window (updated on
+	/// `show`, `show_at`, `hide`, and `hide_on_blur`).
+	pub fn is_visible(&self) -> bool {
+		self.visible.load(Ordering::Acquire)
 	}
 	pub fn wake(&self) -> bool {
 		if self.pending.swap(true, Ordering::AcqRel) {
@@ -142,15 +203,41 @@ impl Wake {
 			false
 		}
 	}
+	/// Request that the window be unminimized, shown, focused, and redrawn.
+	/// On Wayland, recreates the native surface if it was destroyed by `hide()`.
+	/// Visibility commands coalesce (the last queued command wins).
+	pub fn show(&self) -> bool {
+		store_visibility_cmd(&self.visibility, VisibilityCmd::Show { position: None });
+		self.wake()
+	}
+	/// Request that the window be moved to `outer_position` (physical pixels),
+	/// unminimized, shown, focused, and redrawn. Visibility commands coalesce.
+	/// Note: top-level placement is compositor-managed on Wayland.
+	pub fn show_at(&self, outer_position: (i32, i32)) -> bool {
+		store_visibility_cmd(
+			&self.visibility,
+			VisibilityCmd::Show {
+				position: Some(outer_position),
+			},
+		);
+		self.wake()
+	}
+	/// Request that the window be hidden cleanly, deactivating focus/IME and
+	/// suppressing redraws until shown again. Visibility commands coalesce.
+	/// On Wayland (where `set_visible(false)` is a no-op), unmaps by destroying
+	/// the native surface while keeping the event loop resident.
+	pub fn hide(&self) -> bool {
+		store_visibility_cmd(&self.visibility, VisibilityCmd::Hide);
+		self.wake()
+	}
 	/// Request that the existing window be unminimized, shown, focused, and refreshed.
 	/// Designed for single-instance hosts restoring an already-open window on re-launch.
 	pub fn bring_to_front(&self) -> bool {
-		self.front.store(true, Ordering::Release);
-		self.wake()
+		self.show()
 	}
 	#[cfg(feature = "desktop")]
-	pub(crate) fn take_front(&self) -> bool {
-		self.front.swap(false, Ordering::AcqRel)
+	pub(crate) fn take_visibility(&self) -> Option<VisibilityCmd> {
+		take_visibility_cmd(&self.visibility)
 	}
 }
 pub enum Event<'a, K> {
@@ -227,15 +314,18 @@ pub fn run_dialogs<K: Copy + Eq, R>(
 	router.router.style = options.style;
 	let events = EventLoop::new()?;
 	events.set_control_flow(ControlFlow::Wait);
+	let shown = options.attributes.visible;
 	let pending = Arc::new(AtomicBool::new(false));
-	let front = Arc::new(AtomicBool::new(false));
+	let visibility = Arc::new(Mutex::new(None));
+	let visible_flag = Arc::new(AtomicBool::new(shown));
 	if let Response::Exit(value) = hook(
 		form,
 		&mut router,
 		Event::Ready(Wake {
 			proxy: events.create_proxy(),
 			pending: pending.clone(),
-			front: front.clone(),
+			visibility: visibility.clone(),
+			visible: visible_flag.clone(),
 		}),
 	) {
 		while router.close(form).is_some() {}
@@ -259,7 +349,15 @@ pub fn run_dialogs<K: Copy + Eq, R>(
 		output: None,
 		clip: &mut SystemClipboard::default(),
 		pending,
-		front,
+		visibility,
+		visible_flag,
+		shown,
+		focused_since_show: false,
+		wayland: false,
+		resumed: false,
+		last_logical_size: None,
+		suppressed_destroy: None,
+		pending_position: None,
 		dirty: true,
 		occluded: false,
 		error: None,
@@ -298,7 +396,15 @@ struct App<'a, K, R, F> {
 	clip: &'a mut SystemClipboard,
 	output: Option<Output>,
 	pending: Arc<AtomicBool>,
-	front: Arc<AtomicBool>,
+	visibility: Arc<Mutex<Option<VisibilityCmd>>>,
+	visible_flag: Arc<AtomicBool>,
+	shown: bool,
+	focused_since_show: bool,
+	wayland: bool,
+	resumed: bool,
+	last_logical_size: Option<LogicalSize<f64>>,
+	suppressed_destroy: Option<WindowId>,
+	pending_position: Option<(i32, i32)>,
 	dirty: bool,
 	occluded: bool,
 	error: Option<Box<dyn std::error::Error>>,
@@ -325,6 +431,10 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		}
 		0.
 	}
+	fn set_shown(&mut self, shown: bool) {
+		self.shown = shown;
+		self.visible_flag.store(shown, Ordering::Release);
+	}
 	fn open(&mut self, events: &ActiveEventLoop) -> Result<()> {
 		let width = self.options.width as f32;
 		let h = self
@@ -334,21 +444,58 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		let pad = 2. * self.options.margin as f32;
 		let initial = LogicalSize::new(width + self.extra() + pad + 1., h.max(self.pane_height()).ceil() + pad + 1.);
 		let min = LogicalSize::new(initial.width, self.pane_height().ceil() + pad + 1.);
-		let mut attr = self.options.attributes.clone().with_min_inner_size(min);
-		if attr.inner_size.is_none() {
+		let mut attr = self.options.attributes.clone().with_min_inner_size(min).with_visible(self.shown);
+		if let Some((x, y)) = self.pending_position.take() {
+			attr = attr.with_position(PhysicalPosition::new(x, y));
+		}
+		if let Some(sz) = self.last_logical_size {
+			attr = attr.with_inner_size(sz);
+		} else if attr.inner_size.is_none() {
 			attr = attr.with_inner_size(initial)
 		}
 		let window = Rc::new(events.create_window(attr)?);
+		if let Some(hook) = &self.options.window_created {
+			hook(&window);
+		}
 		let context = Context::new(window.clone())?;
 		let surface = softbuffer::Surface::new(&context, window.clone())?;
-		self.router.active_mut(self.form).set_active(window.has_focus());
+		self.suppressed_destroy = None;
+		self.focused_since_show = window.has_focus();
+		self.router.active_mut(self.form).set_active(self.focused_since_show);
 		self.occluded = false;
 		self.dirty = true;
 		self.placement.reset_emission();
 		self.placement.record_window(&window);
-		window.request_redraw();
+		if self.shown {
+			window.request_redraw();
+		}
 		self.output = Some(Output { window, surface });
 		Ok(())
+	}
+	fn hide_open_window(&mut self) {
+		self.set_shown(false);
+		self.focused_since_show = false;
+		self.pending_position = None;
+		self.router.dismiss_popup();
+		self.router.active_mut(self.form).set_active(false);
+		self.router.router.invalidate();
+		self.dirty = true;
+		if let Some(out) = &self.output {
+			self.placement.record_window(&out.window);
+			let size = out.window.inner_size();
+			if size.width > 0 && size.height > 0 {
+				self.last_logical_size = Some(size.to_logical::<f64>(out.window.scale_factor()));
+			}
+			self.router.sync_ime(self.form, &out.window);
+			if self.wayland {
+				// Wayland's xdg_toplevel has no set_visible(false); unmap by dropping
+				// the native surface while keeping the event loop resident.
+				self.suppressed_destroy = Some(out.window.id());
+				self.output = None;
+			} else {
+				out.window.set_visible(false);
+			}
+		}
 	}
 	fn finish_placement(&mut self) {
 		if let Some(out) = &self.output {
@@ -382,7 +529,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 					m.state.cache.invalidate_form();
 				}
 				self.dirty = true;
-				if !self.occluded && out.window.is_minimized() != Some(true) {
+				if self.shown && !self.occluded && out.window.is_minimized() != Some(true) {
 					out.window.request_redraw();
 				}
 			}
@@ -428,7 +575,17 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 			.as_ref()
 			.and_then(|m| m.state.layout.as_ref())
 			.map_or(b, |layout| layout.form);
-		let hidden = self.occluded || size.width == 0 || size.height == 0 || window.is_minimized() == Some(true);
+		if matches!(event, Focused(true)) && self.shown {
+			self.focused_since_show = true;
+		}
+		if matches!(event, Focused(false)) && should_hide_on_blur(self.options.hide_on_blur, self.shown, self.focused_since_show) {
+			self.hide_open_window();
+			return Ok(());
+		}
+		if !self.shown && !matches!(event, Resized(_) | ScaleFactorChanged { .. }) {
+			return Ok(());
+		}
+		let hidden = !self.shown || self.occluded || size.width == 0 || size.height == 0 || window.is_minimized() == Some(true);
 		if hidden && !matches!(event, Focused(_) | Resized(_) | ScaleFactorChanged { .. }) {
 			return Ok(());
 		}
@@ -573,7 +730,10 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 }
 impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Response<R>> ApplicationHandler for App<'_, K, R, F> {
 	fn resumed(&mut self, events: &ActiveEventLoop) {
+		self.resumed = true;
+		self.wayland = is_wayland_display(events);
 		if self.output.is_none()
+			&& (!self.wayland || self.shown)
 			&& let Err(e) = self.open(events)
 		{
 			self.error = Some(e);
@@ -581,6 +741,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		}
 	}
 	fn suspended(&mut self, _: &ActiveEventLoop) {
+		self.resumed = false;
 		self.router.active_mut(self.form).set_active(false);
 		self.router.router.invalidate();
 		if let Some(o) = &self.output {
@@ -591,22 +752,51 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 	}
 	fn user_event(&mut self, events: &ActiveEventLoop, _: ()) {
 		self.pending.swap(false, Ordering::AcqRel);
-		let restored = if self.front.swap(false, Ordering::AcqRel)
-			&& let Some(out) = &self.output
-		{
-			out.window.set_minimized(false);
-			out.window.set_visible(true);
-			out.window.focus_window();
-			self.dirty = true;
-			true
-		} else {
-			false
+		let restored = match take_visibility_cmd(&self.visibility) {
+			Some(VisibilityCmd::Show { position }) => {
+				self.set_shown(true);
+				if let Some(out) = &self.output {
+					if let Some((x, y)) = position {
+						out.window.set_outer_position(PhysicalPosition::new(x, y));
+					}
+					out.window.set_minimized(false);
+					out.window.set_visible(true);
+					out.window.focus_window();
+					let focused = out.window.has_focus();
+					self.focused_since_show = focused;
+					self.router.active_mut(self.form).set_active(focused);
+					self.router.sync_ime(self.form, &out.window);
+					self.dirty = true;
+					true
+				} else {
+					self.pending_position = position;
+					if self.resumed {
+						if let Err(e) = self.open(events) {
+							self.error = Some(e);
+							events.exit();
+							return;
+						}
+						true
+					} else {
+						false
+					}
+				}
+			}
+			Some(VisibilityCmd::Hide) => {
+				self.hide_open_window();
+				false
+			}
+			None => false,
 		};
 		self.update(events, Event::Refresh, restored)
 	}
 	#[cfg(feature = "data")]
 	fn about_to_wait(&mut self, events: &ActiveEventLoop) {
-		if self.router.scroll_drag(self.form) {
+		if !self.shown || self.occluded {
+			events.set_control_flow(ControlFlow::Wait);
+			return;
+		}
+		if unuit_ui::__shell::scroll_drag(self.router, self.form) {
 			self.request(true)
 		}
 		events.set_control_flow(
@@ -617,6 +807,10 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		)
 	}
 	fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+		if self.suppressed_destroy == Some(id) && matches!(event, WindowEvent::Destroyed) {
+			self.suppressed_destroy = None;
+			return;
+		}
 		if !events.exiting()
 			&& self.output.as_ref().is_some_and(|o| o.window.id() == id)
 			&& let Err(e) = self.dispatch(events, event)
@@ -677,18 +871,55 @@ mod tests {
 	}
 
 	#[test]
-	fn options_builder_attaches_placement_exit_hook() {
-		let options = Options::<u32>::new("Test", 360).on_placement_exit(|_| {});
+	fn options_builder_attaches_resident_popup_hooks() {
+		let options = Options::<u32>::new("Test", 360)
+			.on_placement_exit(|_| {})
+			.hide_on_blur(true)
+			.on_window_created(|_| {});
 		assert!(options.placement_exit.is_some());
+		assert!(options.hide_on_blur);
+		assert!(options.window_created.is_some());
 	}
 
 	#[test]
-	fn front_flag_coalesces_until_consumed() {
-		let front = AtomicBool::new(false);
-		assert!(!front.swap(false, Ordering::AcqRel));
-		front.store(true, Ordering::Release);
-		front.store(true, Ordering::Release);
-		assert!(front.swap(false, Ordering::AcqRel));
-		assert!(!front.swap(false, Ordering::AcqRel));
+	fn visibility_commands_coalesce_last_wins() {
+		let slot = Mutex::new(None);
+		assert_eq!(take_visibility_cmd(&slot), None);
+
+		store_visibility_cmd(&slot, VisibilityCmd::Show { position: None });
+		store_visibility_cmd(&slot, VisibilityCmd::Hide);
+		assert_eq!(take_visibility_cmd(&slot), Some(VisibilityCmd::Hide));
+		assert_eq!(take_visibility_cmd(&slot), None);
+
+		store_visibility_cmd(&slot, VisibilityCmd::Hide);
+		store_visibility_cmd(&slot, VisibilityCmd::Show { position: Some((100, 200)) });
+		assert_eq!(
+			take_visibility_cmd(&slot),
+			Some(VisibilityCmd::Show { position: Some((100, 200)) })
+		);
+
+		store_visibility_cmd(&slot, VisibilityCmd::Show { position: Some((100, 200)) });
+		store_visibility_cmd(&slot, VisibilityCmd::Show { position: None });
+		assert_eq!(take_visibility_cmd(&slot), Some(VisibilityCmd::Show { position: None }));
+		assert_eq!(take_visibility_cmd(&slot), None);
+	}
+
+	#[test]
+	fn visibility_flag_matches_initial_and_updates() {
+		let flag = Arc::new(AtomicBool::new(false));
+		assert!(!flag.load(Ordering::Acquire));
+		flag.store(true, Ordering::Release);
+		assert!(flag.load(Ordering::Acquire));
+		flag.store(false, Ordering::Release);
+		assert!(!flag.load(Ordering::Acquire));
+	}
+
+	#[test]
+	fn hide_on_blur_waits_for_focus_after_show() {
+		assert!(!should_hide_on_blur(false, true, true));
+		assert!(!should_hide_on_blur(true, false, true));
+		// X11/Xwayland may emit a spurious Focused(false) immediately after map before Focused(true).
+		assert!(!should_hide_on_blur(true, true, false));
+		assert!(should_hide_on_blur(true, true, true));
 	}
 }

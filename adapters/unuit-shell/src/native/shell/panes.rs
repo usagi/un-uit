@@ -47,7 +47,7 @@ pub(super) struct Deck<K> {
 impl Deck<u32> {
 	pub(super) fn pressed_instance(&self, group: u32) -> Option<unuit_ui::Instance> {
 		let pane = self.items.iter().find(|p| p.id == group)?;
-		pane.form.instance(pane.host.router.style.pressed?.id)
+		unuit_ui::__shell::instance(&pane.form, pane.host.router.style.pressed?.id)
 	}
 }
 impl<K> Default for Deck<K> {
@@ -103,12 +103,12 @@ impl<K: Copy + Eq> Deck<K> {
 				return true;
 			}
 			p.form.composing()
-		}) || (self.captured && !self.items.iter().any(|p| p.form.sliding().is_some()))
+		}) || (self.captured && !self.items.iter().any(|p| unuit_ui::__shell::sliding(&p.form).is_some()))
 	}
 	#[cfg(feature = "live")]
 	pub(super) fn cancel_slides(&mut self) {
 		for p in &mut self.items {
-			if let Some(id) = p.form.sliding() {
+			if let Some(id) = unuit_ui::__shell::sliding(&p.form) {
 				p.form.cancel_number(id).expect("active numeric preview");
 				p.host.router.invalidate();
 				p.dirty = true;
@@ -192,7 +192,7 @@ impl<K: Copy + Eq> Deck<K> {
 				if p.form.secret_focus() {
 					return true;
 				}
-				p.form.composing() || p.form.sliding().is_some()
+				p.form.composing() || unuit_ui::__shell::sliding(&p.form).is_some()
 			})
 	}
 	pub fn push(&mut self, id: K, mut form: Form<K>) {
@@ -289,7 +289,7 @@ impl<K: Copy + Eq> Deck<K> {
 	}
 	#[cfg(feature = "repeat")]
 	pub(super) fn instance(&self, id: u32) -> Option<unuit_ui::Instance> {
-		self.items.iter().find_map(|p| p.form.instance(id))
+		self.items.iter().find_map(|p| unuit_ui::__shell::instance(&p.form, id))
 	}
 	pub(super) fn edit(&mut self, id: K) -> Option<&mut Form<K>> {
 		let p = self.items.iter_mut().find(|p| p.id == id)?;
@@ -368,7 +368,7 @@ impl<K: Copy + Eq> Deck<K> {
 				if self.captured && self.active == Some(i) {
 					self.captured = false;
 				}
-				if let Some(id) = p.form.sliding() {
+				if let Some(id) = unuit_ui::__shell::sliding(&p.form) {
 					let _ = p.form.cancel_number(id);
 				}
 				p.host.router.invalidate();
@@ -406,7 +406,7 @@ impl<K: Copy + Eq> Deck<K> {
 	pub(super) fn view_edge(&self, root: &Form<K>, reverse: bool) -> bool {
 		let current = self.active.map_or(0, |i| i + 1);
 		let at = self.active.map_or(root, |i| &self.items[i].form);
-		if at.focus() != at.tab_edge(!reverse) {
+		if at.focus() != unuit_ui::__shell::tab_edge(at, !reverse) {
 			return false;
 		}
 		self.next(root, reverse).is_none_or(|(i, _)| {
@@ -428,7 +428,7 @@ impl<K: Copy + Eq> Deck<K> {
 				}
 				&p.form
 			};
-			if let Some(id) = form.tab_edge(reverse) {
+			if let Some(id) = unuit_ui::__shell::tab_edge(form, reverse) {
 				return Some((j.checked_sub(1), id));
 			}
 		}
@@ -508,7 +508,7 @@ impl<K: Copy + Eq> Deck<K> {
 			CursorLeft { .. } | Resized(_) | ScaleFactorChanged { .. } | Occluded(true) => {
 				self.captured = false;
 				for p in &mut self.items {
-					if let Some(id) = p.form.sliding() {
+					if let Some(id) = unuit_ui::__shell::sliding(&p.form) {
 						let _ = p.form.cancel_number(id);
 					}
 					p.host.router.invalidate();
@@ -536,14 +536,14 @@ impl<K: Copy + Eq> Deck<K> {
 				};
 				if let Some(i) = under {
 					let p = &mut self.items[i];
-					if p.form.wheel_at(a, b, dy) {
+					if unuit_ui::__shell::wheel_at(&mut p.form, a, b, dy) {
 						p.mark(x.layout);
 						x.window.request_redraw()
 					}
 					return stop;
 				}
 				if self.active.is_some() {
-					if x.layout.form.contains(a, b) && x.root.wheel_at(a, b, dy) {
+					if x.layout.form.contains(a, b) && unuit_ui::__shell::wheel_at(x.root, a, b, dy) {
 						x.cache.invalidate_form();
 						x.window.request_redraw()
 					}
@@ -562,9 +562,9 @@ impl<K: Copy + Eq> Deck<K> {
 					}
 					self.switch(&mut x, under);
 					if let Some(i) = under {
-						self.items[i].host.router.cursor_at(x.at)
+						unuit_ui::__shell::cursor_at(&mut self.items[i].host.router, x.at)
 					} else {
-						x.host.router.cursor_at(x.at)
+						unuit_ui::__shell::cursor_at(&mut x.host.router, x.at)
 					}
 					self.captured = true;
 				} else {
@@ -590,13 +590,13 @@ impl<K: Copy + Eq> Deck<K> {
 					&& !f.composing()
 					&& (mods - ModifiersState::SHIFT).is_empty()
 					&& f.focus().is_some()
-					&& f.focus() == f.tab_edge(!reverse)
+					&& f.focus() == unuit_ui::__shell::tab_edge(f, !reverse)
 					&& let Some((next, id)) = self.next(x.root, reverse)
 				{
 					self.switch(&mut x, next);
 					let next_form = self.active_mut(x.root);
 					next_form.focus_on(id);
-					next_form.reveal_focus();
+					unuit_ui::__shell::reveal_focus(next_form);
 					self.sync(x.window);
 					return Ok(Some(Outcome::Focus(Some(id))));
 				}
@@ -663,7 +663,7 @@ impl Deck<u32> {
 			let find = |key| self.items.iter().position(|p| p.id == key).unwrap();
 			let indices = [find(from), find(to)];
 			let [a, b] = self.items.get_disjoint_mut(indices).unwrap();
-			a.form.transfer_control(id, &mut b.form);
+			unuit_ui::__shell::transfer_control(&mut a.form, id, &mut b.form);
 		}
 		if let Some((i, id, to, active)) = transfer {
 			let j = self.items.iter().position(|p| p.id == to).unwrap();
@@ -693,7 +693,7 @@ impl Deck<u32> {
 				}
 				send(result.map(|(p, id)| {
 					#[cfg(feature = "repeat")]
-					let (slot, depth) = p.form.instance(id).map_or((id, 0), |i| (i.slot, i.depth as u32));
+					let (slot, depth) = unuit_ui::__shell::instance(&p.form, id).map_or((id, 0), |i| (i.slot, i.depth as u32));
 					#[cfg(not(feature = "repeat"))]
 					let (slot, depth) = (id, 0);
 					Selection::Control([
@@ -713,7 +713,7 @@ impl Deck<u32> {
 	pub(super) fn inspection(&self, id: u32, site: screen::Site, instance: u32) -> Option<screen::Inspection> {
 		for pane in &self.items {
 			let Some(frame) = pane.frame else { continue };
-			if pane.form.index(id).is_none() {
+			if unuit_ui::__shell::index(&pane.form, id).is_none() {
 				continue;
 			}
 			let mut bounds: Option<Bounds> = None;

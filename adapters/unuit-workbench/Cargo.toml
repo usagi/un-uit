@@ -17,7 +17,7 @@ system-fonts = ["canvas", "unuit-canvas/system-fonts"]
 [dependencies]
 unuit = { version = "2.0.0", path = "../..", default-features = false, features = ["layout"] }
 unuit-line = { version = "2.0.0", path = "../unuit-line", features = ["edit"] }
-unuit-canvas = { version = "2.0.0", path = "../unuit-canvas", optional = true, default-features = false }
+unuit-canvas = { version = "2.2.0", path = "../unuit-canvas", optional = true, default-features = false }
 ab_glyph = { version = "0.2.33", optional = true }
 
 [lints]

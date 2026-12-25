@@ -510,6 +510,7 @@ impl<K: Copy + Eq> Form<K> {
 	}
 	#[cfg(any(feature = "workspace", feature = "forms"))]
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn reveal_focus(&mut self) {
 		if let Some(panel) = &mut self.panel {
 			panel.focus = None;

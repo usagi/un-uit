@@ -41,10 +41,20 @@ impl<K> Tool<K> {
 	}
 }
 
+/// Visual tab bar style for [`Workspace`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TabStyle {
+	#[default]
+	Flat,
+	Folder,
+}
+
 struct Page<K> {
 	id: K,
 	label: Cow<'static, str>,
 	saved: Option<Form<K>>,
+	dirty: bool,
+	disabled_reason: Option<Box<str>>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Slot {
@@ -163,6 +173,7 @@ pub struct Workspace<K> {
 	eat_click: bool,
 	key_up: Option<N>,
 	changed: bool,
+	tab_style: TabStyle,
 }
 impl<K> Default for Workspace<K> {
 	fn default() -> Self {
@@ -185,6 +196,7 @@ impl<K> Default for Workspace<K> {
 			eat_click: false,
 			key_up: None,
 			changed: false,
+			tab_style: TabStyle::Flat,
 		}
 	}
 }
@@ -196,9 +208,52 @@ impl<K: Copy + Eq> Workspace<K> {
 				id,
 				label: label.into(),
 				saved: None,
+				dirty: false,
+				disabled_reason: None,
 			}],
 			..Self::default()
 		}
+	}
+	pub fn with_tab_style(mut self, style: TabStyle) -> Self {
+		self.tab_style = style;
+		self
+	}
+	pub fn set_tab_style(&mut self, style: TabStyle) {
+		if self.tab_style != style {
+			self.tab_style = style;
+			self.measured = None;
+		}
+	}
+	pub fn tab_style(&self) -> TabStyle {
+		self.tab_style
+	}
+	pub fn set_tab_dirty(&mut self, id: K, dirty: bool) -> bool {
+		let Some(p) = self.pages.iter_mut().find(|p| p.id == id) else {
+			return false;
+		};
+		p.dirty = dirty;
+		true
+	}
+	pub fn is_tab_dirty(&self, id: K) -> bool {
+		self.pages.iter().find(|p| p.id == id).is_some_and(|p| p.dirty)
+	}
+	pub fn set_tab_disabled(&mut self, id: K, reason: Option<impl Into<Box<str>>>) -> bool {
+		let Some(p) = self.pages.iter_mut().find(|p| p.id == id) else {
+			return false;
+		};
+		p.disabled_reason = reason.map(Into::into);
+		true
+	}
+	/// Re-enable a disabled tab without requiring a type annotation for `None`.
+	pub fn enable_tab(&mut self, id: K) -> bool {
+		let Some(p) = self.pages.iter_mut().find(|p| p.id == id) else {
+			return false;
+		};
+		p.disabled_reason = None;
+		true
+	}
+	pub fn tab_disabled_reason(&self, id: K) -> Option<&str> {
+		self.pages.iter().find(|p| p.id == id)?.disabled_reason.as_deref()
 	}
 	pub fn add_tab(&mut self, id: K, label: impl Into<Cow<'static, str>>, mut form: Form<K>) -> Result<(), K> {
 		if self.pages.is_empty() || self.pages.iter().any(|p| p.id == id) {
@@ -210,6 +265,8 @@ impl<K: Copy + Eq> Workspace<K> {
 			id,
 			label: label.into(),
 			saved: Some(form),
+			dirty: false,
+			disabled_reason: None,
 		});
 		Ok(())
 	}
@@ -346,14 +403,24 @@ impl<K: Copy + Eq> Workspace<K> {
 	}
 	pub(crate) fn resting_height(&self, width: f32) -> f32 {
 		let mut bar = Bar::default();
-		bar.layout(unuit::area(0., 0., width, 0.), self.pages.len(), &self.tools);
-		bar.height
+		if self.tab_style == TabStyle::Folder && !self.pages.is_empty() {
+			let tab_h = crate::tab_sheet::TabSheetSpec::default().tab_height;
+			if self.tools.is_empty() {
+				tab_h
+			} else {
+				bar.layout(unuit::area(0., 0., width, 0.), 0, &self.tools);
+				tab_h + 4. + bar.height
+			}
+		} else {
+			bar.layout(unuit::area(0., 0., width, 0.), self.pages.len(), &self.tools);
+			bar.height
+		}
 	}
 	pub(crate) fn switch(&mut self, root: &mut Form<K>, id: K) -> bool {
 		let Some(i) = self.pages.iter().position(|p| p.id == id) else {
 			return false;
 		};
-		if i == self.active || root.composing() || self.menu_open() {
+		if i == self.active || self.pages[i].disabled_reason.is_some() || root.composing() || self.menu_open() {
 			return false;
 		}
 		let active = root.is_active();
@@ -390,7 +457,10 @@ impl<K: Copy + Eq> Workspace<K> {
 		}
 	}
 	fn enabled(&self, s: Slot) -> bool {
-		self.action(s).is_none_or(|a| a.enabled)
+		match s {
+			Slot::Tab(i) => self.pages.get(i).is_some_and(|p| p.disabled_reason.is_none()),
+			_ => self.action(s).is_none_or(|a| a.enabled),
+		}
 	}
 	fn valid(root: &Form<K>, h: Hit<K>) -> bool {
 		root.enabled(h.id)
@@ -477,16 +547,54 @@ impl<K: Copy + Eq> Workspace<K> {
 		if self.pressed == Some(c.slot) || focus {
 			s.rect(b.inset(2., 2.), r, if primary { ink } else { colors.focus }, 1.5);
 		}
+		let is_dirty = matches!(c.slot, Slot::Tab(i) if self.pages[i].dirty);
 		let text = b.inset(10., 2.);
+		let label_w = if is_dirty { (text.w - 14.).max(0.) } else { text.w };
 		let h = (style.field.size * 1.28).min(text.h);
-		let run = s.prepare(label, style.field.size, h, crate::Mode::End(text.w))?;
+		let run = s.prepare(label, style.field.size, h, crate::Mode::End(label_w))?;
 		let w = run.plan().lines().next().map_or(0., |l| l.width());
 		let dx = if matches!(c.slot, Slot::Item(_)) {
 			0.
 		} else {
-			((text.w - w) * 0.5).max(0.)
+			((label_w - w) * 0.5).max(0.)
 		};
-		s.text(text.local(dx, (text.h - h) * 0.5, text.w - dx, h), &run, ink, 0.);
+		s.text(text.local(dx, (text.h - h) * 0.5, label_w - dx, h), &run, ink, 0.);
+		if is_dirty {
+			let d = 6.;
+			let x = (text.right() - 2. - d).max(text.x);
+			let y = text.y + (text.h - d) * 0.5;
+			s.rect(unuit::area(x, y, d, d), d * 0.5, colors.focus, 0.);
+		}
+		Ok(())
+	}
+	fn paint_ear_label<S: Surface>(
+		s: &mut S,
+		ear: &crate::tab_sheet::TabEar,
+		label: &str,
+		is_dirty: bool,
+		ink: u32,
+		style: PanelStyle<K>,
+	) -> Result<(), PaintError> {
+		let colors = style.field.colors;
+		let show_dot = is_dirty && ear.visual.w >= 12.;
+		let lt = ear.label.inset(6., 0.);
+		let lw = if show_dot { (lt.w - 12.).max(0.) } else { lt.w };
+		let lh = (style.field.size * 1.28).min(lt.h);
+		if lw > 0. && lh > 0. {
+			match s.prepare(label, style.field.size, lh, crate::Mode::End(lw)) {
+				Ok(run) => {
+					let w = run.plan().lines().next().map_or(0., |ln| ln.width());
+					let dx = ((lw - w) * 0.5).max(0.);
+					s.text(lt.local(dx, (lt.h - lh) * 0.5, lw - dx, lh), &run, ink, 0.);
+				}
+				Err(crate::Error::TooNarrow | crate::Error::InvalidMetric) => {}
+				Err(e) => return Err(e.into()),
+			}
+		}
+		if show_dot {
+			let dot = crate::tab_sheet::dirty_dot_bounds(ear, 6.);
+			s.rect(dot, dot.w * 0.5, colors.focus, 0.);
+		}
 		Ok(())
 	}
 	pub(crate) fn paint<T: Prepared>(
@@ -500,7 +608,32 @@ impl<K: Copy + Eq> Workspace<K> {
 		if b.w < 56. || !b.w.is_finite() || !b.h.is_finite() {
 			return Err(PaintError::Layout(LayoutError::InvalidBounds));
 		}
-		self.bar.layout(b, self.pages.len(), &self.tools);
+		let folder_layout = if self.tab_style == TabStyle::Folder && !self.pages.is_empty() {
+			let spec = crate::tab_sheet::TabSheetSpec::default();
+			let tab_h = spec.tab_height;
+			if self.tools.is_empty() {
+				self.bar.cells.clear();
+				self.bar.hidden.clear();
+				self.bar.height = tab_h;
+			} else {
+				self.bar
+					.layout(b.local(0., tab_h + 4., b.w, (b.h - tab_h - 4.).max(0.)), 0, &self.tools);
+				self.bar.height += tab_h + 4.;
+			}
+			let layout = crate::tab_sheet::TabSheetLayout::compute(b, self.pages.len(), Some(self.active), spec);
+			if let Some(ref l) = layout {
+				let ears = l.ears().iter().map(|ear| Cell {
+					slot: Slot::Tab(ear.index),
+					b: ear.hit,
+				});
+				// Insert ears before toolbar cells so F6 lands on Tab 0 first, matching Flat.
+				self.bar.cells.splice(0..0, ears);
+			}
+			layout
+		} else {
+			self.bar.layout(b, self.pages.len(), &self.tools);
+			None
+		};
 		let body = b.local(0., self.bar.height, b.w, b.h - self.bar.height);
 		if body.h < 0. {
 			return Err(PaintError::Layout(LayoutError::TooSmall {
@@ -509,6 +642,58 @@ impl<K: Copy + Eq> Workspace<K> {
 		}
 		self.body = Some(body);
 		let style = back.unwrap_or(router.style);
+		if let Some(ref l) = folder_layout {
+			let colors = style.field.colors;
+			// Pass 1: recessed inactive ears behind the sheet top border.
+			for ear in l.ears() {
+				if ear.active {
+					continue;
+				}
+				let slot = Slot::Tab(ear.index);
+				let hot = self.hot == Some(slot);
+				let enabled = self.enabled(slot);
+				let focus = self.nav == Some(slot);
+				let fill = if hot && enabled { colors.selection } else { colors.fill };
+				let r = ear.radii[0];
+				let tall = ear.visual.local(0., 0., ear.visual.w, ear.visual.h + r);
+				s.clipped(ear.visual, |s| {
+					s.rect(tall, r, fill, 0.);
+					s.rect(tall, r, colors.border, 1.);
+				})?;
+				if focus {
+					s.rect(ear.visual.inset(2., 2.), (ear.radii[0] - 2.).max(0.), colors.focus, 1.5);
+				}
+				let ink = if enabled { colors.text } else { colors.muted };
+				Self::paint_ear_label(s, ear, &self.pages[ear.index].label, self.pages[ear.index].dirty, ink, style)?;
+			}
+			// Pass 2: connected sheet body.
+			let sheet = l.sheet();
+			s.rect(sheet, l.sheet_radii()[2], colors.fill, 0.);
+			s.rect(sheet, l.sheet_radii()[2], colors.border, 1.);
+			// Pass 3: active ear + horizontal seam bridge + accent bar.
+			if let Some(ear) = l.active_ear() {
+				let slot = Slot::Tab(ear.index);
+				let focus = self.nav == Some(slot);
+				let enabled = self.enabled(slot);
+				let r = ear.radii[0];
+				let tall = ear.visual.local(0., 0., ear.visual.w, ear.visual.h + r);
+				s.clipped(ear.visual, |s| {
+					s.rect(tall, r, colors.fill, 0.);
+					s.rect(tall, r, colors.border, 1.);
+				})?;
+				if let Some(bridge) = l.seam_bridge() {
+					s.rect(bridge, 0., colors.fill, 0.);
+				}
+				if let Some(bar) = l.accent_bar() {
+					s.rect(bar, bar.h * 0.5, colors.focus, 0.);
+				}
+				if focus {
+					s.rect(ear.visual.inset(2., 2.), (ear.radii[0] - 2.).max(0.), colors.focus, 1.5);
+				}
+				let ink = if enabled { colors.text } else { colors.muted };
+				Self::paint_ear_label(s, ear, &self.pages[ear.index].label, self.pages[ear.index].dirty, ink, style)?;
+			}
+		}
 		let h = if let Some(back) = back {
 			root.paint_all(body, back, s, |_| {})?
 		} else {
@@ -532,6 +717,9 @@ impl<K: Copy + Eq> Workspace<K> {
 			self.nav = None
 		}
 		for &cell in &self.bar.cells {
+			if folder_layout.is_some() && matches!(cell.slot, Slot::Tab(_)) {
+				continue;
+			}
 			self.draw_cell(s, cell, style)?
 		}
 		self.menu_cells.clear();
@@ -729,8 +917,14 @@ impl<K: Copy + Eq> Workspace<K> {
 				return None;
 			}
 		} else if key == N::Tab && mods.control_key() && self.pages.len() > 1 {
-			let n = self.pages.len();
-			let next = (self.active + if mods.shift_key() { n - 1 } else { 1 }) % n;
+			let nav = if mods.shift_key() {
+				crate::tab_sheet::TabNav::Prev
+			} else {
+				crate::tab_sheet::TabNav::Next
+			};
+			let next = crate::tab_sheet::navigate(self.pages.len(), Some(self.active), nav, |i| {
+				self.pages[i].disabled_reason.is_none()
+			})?;
 			return Some(self.activate(root, Slot::Tab(next)));
 		} else if key == N::F6 {
 			if self.nav.is_some() {
@@ -745,6 +939,21 @@ impl<K: Copy + Eq> Workspace<K> {
 				N::ArrowLeft | N::ArrowRight if slot == Slot::Divider => {
 					if let (Some(b), Some(sep), Some(d)) = (self.body, self.separator(), root.divider()) {
 						d.move_to(b, sep.center().0 + if key == N::ArrowLeft { -12. } else { 12. });
+					}
+				}
+				N::Home | N::End | N::ArrowLeft | N::ArrowRight if matches!(slot, Slot::Tab(_)) => {
+					let Slot::Tab(i) = slot else { unreachable!() };
+					let nav = match key {
+						N::Home => crate::tab_sheet::TabNav::First,
+						N::End => crate::tab_sheet::TabNav::Last,
+						N::ArrowLeft => crate::tab_sheet::TabNav::Prev,
+						N::ArrowRight => crate::tab_sheet::TabNav::Next,
+						_ => unreachable!(),
+					};
+					if let Some(next) =
+						crate::tab_sheet::navigate(self.pages.len(), Some(i), nav, |idx| self.pages[idx].disabled_reason.is_none())
+					{
+						self.nav = Some(Slot::Tab(next));
 					}
 				}
 				N::Tab | N::ArrowLeft | N::ArrowRight => self.nav = self.step(key == N::ArrowLeft || key == N::Tab && mods.shift_key()),
@@ -917,5 +1126,90 @@ impl<K: Copy + Eq> Workspace<K> {
 			_ => return None,
 		}
 		Some(result)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{Action, Mode, standard::Surface};
+
+	struct NarrowTestSurface;
+	impl Surface for NarrowTestSurface {
+		type Text = crate::Plan;
+		fn clipped<R>(&mut self, _: Bounds, draw: impl FnOnce(&mut Self) -> R) -> Result<R, crate::Error> {
+			Ok(draw(self))
+		}
+		fn prepare(&mut self, text: &str, size: f32, _height: f32, mode: Mode) -> Result<Self::Text, crate::Error> {
+			// Match real Plan::new contract: zero width is InvalidMetric, cramped ellipsis is TooNarrow.
+			if matches!(mode, Mode::End(w) if w <= 0.) {
+				return Err(crate::Error::InvalidMetric);
+			}
+			crate::Plan::new(text, mode, |s| s.chars().count() as f32 * size * 0.55)
+		}
+		fn text(&mut self, _: Bounds, _: &Self::Text, _: u32, _: f32) {}
+		fn rect(&mut self, _: Bounds, _: f32, _: u32, _: f32) {}
+	}
+
+	fn make_form(id: u32) -> Form<u32> {
+		Form::new([crate::Control::button(id)]).unwrap()
+	}
+
+	#[test]
+	fn folder_narrow_dirty_tabs_paint_without_error() {
+		let mut root = make_form(100);
+		let mut ws = Workspace::new(1u32, "One").with_tab_style(TabStyle::Folder);
+		for (id, name) in [(2u32, "Two"), (3, "Three"), (4, "Four")] {
+			ws.add_tab(id, name, make_form(100 + id)).unwrap();
+			ws.set_tab_dirty(id, true);
+		}
+		ws.set_tab_dirty(1, true);
+		let mut router = Router::default();
+		// 112 DIP / 4 tabs = 28 DIP per tab, leaving 0 DIP after inset + padding + dirty dot.
+		let res = ws.paint(&mut root, &mut router, unuit::area(0., 0., 112., 200.), &mut NarrowTestSurface, None);
+		assert!(res.is_ok(), "narrow folder tabs must not error: {res:?}");
+		// Even narrower (56 DIP / 4 tabs = 14 DIP per tab) stays safe.
+		let res2 = ws.paint(&mut root, &mut router, unuit::area(0., 0., 56., 200.), &mut NarrowTestSurface, None);
+		assert!(res2.is_ok(), "cramped folder tabs must not error: {res2:?}");
+	}
+
+	#[test]
+	fn folder_resting_height_matches_paint_and_invalidates_on_style_switch() {
+		let mut root = make_form(100);
+		let mut ws = Workspace::new(1u32, "Tab1");
+		for id in 2u32..=10 {
+			ws.add_tab(id, "Tab", make_form(100 + id)).unwrap();
+		}
+		let flat_h = ws.height(400.);
+		assert!(flat_h > 100., "flat 10 tabs at 400 DIP should wrap to multiple rows");
+
+		ws.set_tab_style(TabStyle::Folder);
+		let folder_h = ws.height(400.);
+		assert_eq!(folder_h, crate::tab_sheet::TabSheetSpec::default().tab_height);
+		let mut router = Router::default();
+		ws.paint(&mut root, &mut router, unuit::area(0., 0., 400., 300.), &mut NarrowTestSurface, None)
+			.unwrap();
+		assert_eq!(ws.bar.height, folder_h);
+
+		// With toolbar, resting height equals tab_h + 4 + tools_height (no wrapped-tab gap).
+		ws.toolbar([Tool::new(Action::new(50, "Run"), 72., 1).unwrap()]).unwrap();
+		let folder_tools_h = ws.height(400.);
+		assert_eq!(folder_tools_h, crate::tab_sheet::TabSheetSpec::default().tab_height + 4. + STEP + 6.);
+		ws.paint(&mut root, &mut router, unuit::area(0., 0., 400., 300.), &mut NarrowTestSurface, None)
+			.unwrap();
+		assert_eq!(ws.bar.height, folder_tools_h);
+		// F6 lands on Tab 0 first even when toolbar is present.
+		assert_eq!(ws.step(false), Some(Slot::Tab(0)));
+	}
+
+	#[test]
+	fn enable_tab_clears_disabled_reason() {
+		let mut ws = Workspace::new(1u32, "One");
+		ws.add_tab(2, "Two", make_form(102)).unwrap();
+		assert!(ws.set_tab_disabled(2, Some("busy")));
+		assert_eq!(ws.tab_disabled_reason(2), Some("busy"));
+		assert!(ws.enable_tab(2));
+		assert_eq!(ws.tab_disabled_reason(2), None);
+		assert!(!ws.enable_tab(999));
 	}
 }

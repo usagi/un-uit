@@ -172,7 +172,7 @@ After:
 
 ```toml
 [build-dependencies]
-unuit-workbench = { version = "2.0", features = ["data"] }
+unuit-workbench = { version = "2.0", features = ["data", "canvas"] }
 ```
 
 ```rust

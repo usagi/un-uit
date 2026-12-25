@@ -116,6 +116,7 @@ impl<K: Copy + Eq, T: Prepared> DialogHost<K, T> {
 	}
 	#[cfg(all(feature = "data", feature = "routing"))]
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn scroll_drag(&mut self, root: &mut Form<K>) -> bool {
 		self.router
 			.scroll_drag(self.stack.last_mut().map_or(root, |d| &mut d.form), std::time::Instant::now())

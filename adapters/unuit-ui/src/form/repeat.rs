@@ -41,6 +41,7 @@ impl Item {
 		self.key
 	}
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn project(rows: &mut [Item], range: std::ops::Range<usize>) -> Result<usize, String> {
 		if range.start > range.end {
 			return Err("reversed window".into());
@@ -101,6 +102,7 @@ pub(super) struct State {
 }
 impl<K: Copy + Eq> Form<K> {
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn instance(&self, id: Id) -> Option<Instance> {
 		self.repeated.as_ref()?.visible.get(&id).copied()
 	}
@@ -128,14 +130,17 @@ impl Form<Id> {
 		state.visible.contains_key(&id).then_some(id)
 	}
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn same_items(&self, items: &[Item]) -> bool {
 		self.repeated.as_ref().is_some_and(|s| s.items == items)
 	}
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn prototype(&self) -> &Self {
 		self.repeated.as_ref().map_or(self, |r| &r.template)
 	}
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn repeat(&mut self, group: Id, items: Vec<Item>, next: &mut Id) -> Result<(), String> {
 		let template = self.prototype();
 		if items.len() > 4096 || template.controls.is_empty() || items.len().saturating_mul(template.controls.len()) > 16384 {
@@ -199,6 +204,7 @@ impl Form<Id> {
 	}
 	#[cfg(feature = "live")]
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn check_shape(&self, shape: &unuit_workbench::codegen::Shape, cursor: &mut Id) -> Result<(), String> {
 		let Some(s) = self.repeated.as_ref() else {
 			return self.validate_order(&shape.order);
@@ -220,6 +226,7 @@ impl Form<Id> {
 	}
 	#[cfg(feature = "live")]
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn migrate_slots(&mut self, shape: unuit_workbench::codegen::Shape, next: &mut Id) {
 		let Some(s) = self.repeated.as_mut() else {
 			return self.reorder_controls(&shape.order);
@@ -251,6 +258,7 @@ impl Form<Id> {
 	}
 	#[cfg(feature = "live")]
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn apply_slot(&mut self, edit: unuit_workbench::codegen::ControlEdit) {
 		let f = match self.repeated.as_mut() {
 			Some(s) => &mut s.template,
@@ -265,6 +273,7 @@ impl Form<Id> {
 		f.live_span(edit.id, edit.span);
 	}
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn enable_slot(&mut self, id: Id, on: bool) {
 		if let Some(s) = self.repeated.as_mut() {
 			s.template.set_enabled(id, on);
@@ -274,6 +283,7 @@ impl Form<Id> {
 		}
 	}
 	#[doc(hidden)]
+	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
 	pub fn refresh_instances(&mut self) {
 		if let Some(mut state) = self.repeated.take() {
 			state.layout(self);

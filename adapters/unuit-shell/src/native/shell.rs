@@ -69,9 +69,26 @@ impl<K: Copy, M> ReplyTo<K, M> {
 	pub fn pane(&self) -> Option<K> {
 		self.pane
 	}
+	/// Current logical visibility state of the primary window.
+	pub fn is_visible(&self) -> bool {
+		self.wake.is_visible()
+	}
 	/// True means queued. Delivery also requires that the original window is still open.
 	pub fn post(&self, value: M) -> bool {
 		self.send.send((self.address, value)).is_ok() && self.wake.wake()
+	}
+	/// Queue a message and request that the primary window be unminimized, shown, and focused.
+	pub fn show(&self, value: M) -> bool {
+		self.send.send((self.address, value)).is_ok() && self.wake.show()
+	}
+	/// Queue a message and request that the primary window be moved to `outer_position`
+	/// (physical pixels), unminimized, shown, and focused.
+	pub fn show_at(&self, outer_position: (i32, i32), value: M) -> bool {
+		self.send.send((self.address, value)).is_ok() && self.wake.show_at(outer_position)
+	}
+	/// Queue a message and request that the primary window be hidden cleanly.
+	pub fn hide(&self, value: M) -> bool {
+		self.send.send((self.address, value)).is_ok() && self.wake.hide()
 	}
 	/// Queue a message and request that the primary window be unminimized, shown, and focused.
 	pub fn bring_to_front(&self, value: M) -> bool {
@@ -145,7 +162,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Page<S, K> {
 		if self.panes.active_mut(&mut self.form).recording().is_some() {
 			return true;
 		}
-		self.form.composing() || self.form.sliding().is_some() || self.panes.busy()
+		self.form.composing() || unuit_ui::__shell::sliding(&self.form).is_some() || self.panes.busy()
 	}
 	pub fn new(id: K, form: Form<K>) -> Self {
 		Self {
@@ -252,7 +269,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Page<S, K> {
 		self
 	}
 	fn standalone_tab(&self, id: K) -> bool {
-		self.tabs.contains(&id) && self.form.index(id).is_none()
+		self.tabs.contains(&id) && unuit_ui::__shell::index(&self.form, id).is_none()
 	}
 	fn activate_layer(&mut self, id: K) -> Outcome<K> {
 		if self.standalone_tab(id) {
@@ -380,6 +397,10 @@ pub struct WindowSpec<S, K> {
 	output: Option<Output>,
 	generation: u64,
 	visible: bool,
+	window_shown: bool,
+	focused_since_show: bool,
+	last_logical_size: Option<LogicalSize<f64>>,
+	pending_position: Option<(i32, i32)>,
 	notified: bool,
 	dirty: bool,
 	occluded: bool,
@@ -393,6 +414,7 @@ pub struct WindowSpec<S, K> {
 }
 impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 	pub fn new(id: K, options: Options<K>, home: Page<S, K>) -> Self {
+		let window_shown = options.attributes.visible;
 		let mut host = Host::default();
 		host.router.style = options.style;
 		Self {
@@ -406,6 +428,10 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 			output: None,
 			generation: 0,
 			visible: false,
+			window_shown,
+			focused_since_show: false,
+			last_logical_size: None,
+			pending_position: None,
 			notified: false,
 			dirty: true,
 			occluded: false,
@@ -426,6 +452,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 	/// hit-test request instead of silently using an interactive fallback.
 	pub fn passive(mut self) -> Self {
 		self.passive = true;
+		self.window_shown = false;
 		self.options.attributes = self.options.attributes.with_active(false).with_visible(false);
 		self
 	}
@@ -440,6 +467,9 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 	}
 	fn retire(&mut self) -> Result<()> {
 		self.hide();
+		self.window_shown = self.options.attributes.visible && !self.passive;
+		self.focused_since_show = false;
+		self.pending_position = None;
 		self.notified = false;
 		self.generation = self.generation.checked_add(1).ok_or("window generation exhausted")?;
 		Ok(())
@@ -520,7 +550,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 			}
 			self.dirty |= old.form != next.form || old.form_revision != next.form_revision;
 		}
-		if self.layers.update(next, viewport) && !self.occluded && o.window.is_minimized() != Some(true) {
+		if self.layers.update(next, viewport) && self.window_shown && !self.occluded && o.window.is_minimized() != Some(true) {
 			o.window.request_redraw()
 		}
 		Ok(())
@@ -536,6 +566,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 		self.layers.cache.reset();
 		self.dirty = true;
 		if let Some(o) = &self.output
+			&& self.window_shown
 			&& !self.occluded
 			&& o.window.is_minimized() != Some(true)
 		{
@@ -766,7 +797,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 			for (j, p) in w.pages.iter_mut().enumerate() {
 				p.panes.prepare(w.options.style, p.composition.is_some())?;
 				for (i, id) in p.tabs.iter().enumerate() {
-					if p.composition.is_none() || p.form.index(*id).is_some() || p.tabs[..i].contains(id) {
+					if p.composition.is_none() || unuit_ui::__shell::index(&p.form, *id).is_some() || p.tabs[..i].contains(id) {
 						return Err("tab actions must have unique IDs outside the root form".into());
 					}
 				}
@@ -859,7 +890,8 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 		let events = EventLoop::new()?;
 		events.set_control_flow(ControlFlow::Wait);
 		let (send, recv) = mpsc::channel();
-		let wake = Wake::new(events.create_proxy());
+		let initial_vis = self.windows.first().is_some_and(|w| w.window_shown);
+		let wake = Wake::new(events.create_proxy(), initial_vis);
 		let fonts = match self.fonts.take() {
 			Some(f) => f,
 			None => Fonts::system()?,
@@ -875,6 +907,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 			clip: SystemClipboard::default(),
 			error: None,
 			resumed: false,
+			wayland: false,
 		};
 		events.run_app(&mut runner)?;
 		if let Some(e) = runner.error {
@@ -894,12 +927,46 @@ struct Runner<S, K, M, F> {
 	clip: SystemClipboard,
 	error: Option<Box<dyn std::error::Error>>,
 	resumed: bool,
+	wayland: bool,
 }
 
 impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, Signal<K, M>, ReplyTo<K, M>) -> Result<Effect<K>>>
 	Runner<S, K, M, F>
 {
+	fn primary_index(&self) -> usize {
+		self.desktop.windows.iter().position(|c| c.joined).unwrap_or(0)
+	}
+	fn sync_primary_visibility(&self) {
+		let idx = self.primary_index();
+		let shown = self.desktop.windows.get(idx).is_some_and(|w| w.window_shown);
+		self.wake.visible.store(shown, Ordering::Release);
+	}
+	fn restore_window_focus(&mut self, i: usize) {
+		let w = &mut self.desktop.windows[i];
+		if let Some(out) = &w.output {
+			let focused = out.window.has_focus();
+			w.focused_since_show = focused;
+			let j = w.index();
+			let page = &mut w.pages[j];
+			let view_focused = page.input.as_ref().is_some_and(|r| r.focused());
+			page.panes.resume(&mut page.form, focused && !view_focused);
+			w.host.sync_ime(&page.form, &out.window);
+			page.panes.sync(&out.window);
+		}
+	}
 	fn drive(&mut self, events: &ActiveEventLoop, i: usize, event: Option<WindowEvent>) -> Result<()> {
+		let primary_idx = self.primary_index();
+		if matches!(event, Some(WindowEvent::Focused(true))) && self.desktop.windows[i].window_shown {
+			self.desktop.windows[i].focused_since_show = true;
+		}
+		if !self.desktop.windows[i].window_shown
+			&& event.is_some()
+			&& !matches!(
+				event,
+				Some(WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(false))
+			) {
+			return Ok(());
+		}
 		if let Some(ev) = event.as_ref()
 			&& let Some(consume) = self.desktop.route_dock(i, ev)
 		{
@@ -1122,6 +1189,12 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				layers::Renderer::Scoped(_, f) => f(model, (w.id, page.id), v, c),
 			}
 		};
+		let was_shown = w.window_shown;
+		let visible_flag = if i == primary_idx {
+			self.wake.visible.clone()
+		} else {
+			Arc::new(AtomicBool::new(w.window_shown))
+		};
 		let mut driver = App {
 			mount: page.composition.as_ref().map(|comp| layers::Mount {
 				height: comp.height,
@@ -1135,7 +1208,15 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			clip: &mut self.clip,
 			output: w.output.take(),
 			pending: self.wake.pending.clone(),
-			front: self.wake.front.clone(),
+			visibility: self.wake.visibility.clone(),
+			visible_flag,
+			shown: w.window_shown,
+			focused_since_show: w.focused_since_show,
+			wayland: self.wayland,
+			resumed: self.resumed,
+			last_logical_size: w.last_logical_size,
+			suppressed_destroy: None,
+			pending_position: w.pending_position,
 			dirty: w.dirty,
 			occluded: w.occluded,
 			error: None,
@@ -1167,15 +1248,38 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			driver.open(events)?;
 			w.notified = true;
 			if w.passive {
-				let window = &driver.output.as_ref().unwrap().window;
-				window.set_cursor_hittest(false)?;
-				window.set_visible(true)
+				{
+					let window = &driver.output.as_ref().unwrap().window;
+					window.set_cursor_hittest(false)?;
+					window.set_visible(true);
+					window.request_redraw();
+				}
+				driver.set_shown(true);
 			}
 		}
-		w.dirty = driver.dirty;
-		w.occluded = driver.occluded;
-		w.frames = driver.finished.frames;
-		w.output = driver.output;
+		let output = driver.output.take();
+		let shown = driver.shown;
+		let focused_since_show = driver.focused_since_show;
+		let last_logical_size = driver.last_logical_size;
+		let pending_position = driver.pending_position;
+		let dirty = driver.dirty;
+		let occluded = driver.occluded;
+		let frames = driver.finished.frames;
+		drop(driver);
+		w.window_shown = shown;
+		w.focused_since_show = focused_since_show;
+		w.last_logical_size = last_logical_size;
+		w.pending_position = pending_position;
+		w.dirty = dirty;
+		w.occluded = occluded;
+		w.frames = frames;
+		w.output = output;
+		if was_shown && !w.window_shown {
+			page.panes.suspend(w.output.as_ref().map(|o| o.window.as_ref()));
+		}
+		if i == primary_idx {
+			self.wake.visible.store(w.window_shown, Ordering::Release);
+		}
 		if let Some(o) = &w.output {
 			page.panes.sync(&o.window);
 		}
@@ -1183,7 +1287,9 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			signal = Some(Signal::Input(page.activate_layer(id)));
 			w.layers.cache.invalidate_form();
 			w.dirty = true;
-			if let Some(o) = &w.output {
+			if w.window_shown
+				&& let Some(o) = &w.output
+			{
 				o.window.request_redraw()
 			}
 		}
@@ -1253,6 +1359,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				if self.desktop.transfer_screen(i, join) && !join && self.resumed {
 					self.drive(events, i, None)?
 				}
+				self.sync_primary_visibility();
 				for w in &mut self.desktop.windows {
 					if w.visible {
 						w.arrange(&self.desktop.model)?
@@ -1262,12 +1369,17 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			Effect::Push(k) => w.navigate(&self.desktop.model, Some(k))?,
 			Effect::Back => w.navigate(&self.desktop.model, None)?,
 			Effect::Open(k) => {
-				let index = self
+				let raw_index = self
 					.desktop
 					.windows
 					.iter()
 					.position(|w| w.id == k)
 					.ok_or_else(|| format!("unknown window {k:?}"))?;
+				let index = if raw_index == 0 {
+					self.desktop.windows.iter().position(|c| c.joined).unwrap_or(0)
+				} else {
+					raw_index
+				};
 				let child = &mut self.desktop.windows[index];
 				if child.satellite.is_some() {
 					return Err("open a satellite via its model".into());
@@ -1276,16 +1388,28 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 					let j = child.index();
 					child.pages[j].enter(&self.desktop.model, child.options.style)?;
 					child.visible = true;
+					child.window_shown = !child.passive;
 					if self.resumed {
-						self.drive(events, index, None)?
+						self.drive(events, index, None)?;
 					}
 				} else if child.output.is_none() && !child.joined && self.resumed {
-					self.drive(events, index, None)?
+					child.window_shown = !child.passive;
+					self.drive(events, index, None)?;
 				} else if !child.passive
 					&& let Some(o) = &child.output
 				{
-					o.window.focus_window()
+					if !child.window_shown {
+						child.window_shown = true;
+						o.window.set_minimized(false);
+						o.window.set_visible(true);
+						child.dirty = true;
+						o.window.request_redraw();
+					}
+					o.window.focus_window();
+					self.restore_window_focus(index);
+					self.desktop.windows[index].arrange(&self.desktop.model)?;
 				}
+				self.sync_primary_visibility();
 			}
 			Effect::Close if i == 0 => events.exit(),
 			Effect::Dismiss(_) | Effect::Close => {
@@ -1332,21 +1456,35 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 {
 	fn resumed(&mut self, e: &ActiveEventLoop) {
 		self.resumed = true;
+		self.wayland = is_wayland_display(e);
 		if let Err(err) = self.reconcile(e) {
 			self.fail(e, err);
 			return;
 		}
+		let any_joined = self.desktop.windows.iter().any(|c| c.joined);
 		for i in 0..self.desktop.windows.len() {
 			let w = &self.desktop.windows[i];
-			if w.visible
-				&& !(i == 0 && self.desktop.windows.iter().any(|c| c.joined))
-				&& w.output.is_none()
-				&& let Err(err) = self.drive(e, i, None)
-			{
+			if !w.visible || (i == 0 && any_joined) || w.output.is_some() {
+				continue;
+			}
+			if self.wayland && !w.window_shown && !w.passive {
+				// Defer native surface creation on Wayland, but still deliver Opened
+				// once so resident apps capture ReplyTo before showing the window.
+				if !w.notified {
+					self.desktop.windows[i].notified = true;
+					if let Err(err) = self.react(e, i, Signal::Opened) {
+						self.fail(e, err);
+						return;
+					}
+				}
+				continue;
+			}
+			if let Err(err) = self.drive(e, i, None) {
 				self.fail(e, err);
 				return;
 			}
 		}
+		self.sync_primary_visibility();
 	}
 	fn suspended(&mut self, _: &ActiveEventLoop) {
 		self.resumed = false;
@@ -1359,14 +1497,67 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 	}
 	fn user_event(&mut self, e: &ActiveEventLoop, _: ()) {
 		self.wake.pending.swap(false, Ordering::AcqRel);
-		if self.wake.take_front()
-			&& let Some(w) = self.desktop.windows.iter_mut().find(|w| w.output.is_some())
-			&& let Some(out) = &w.output
-		{
-			out.window.set_minimized(false);
-			out.window.set_visible(true);
-			out.window.focus_window();
-			w.dirty = true;
+		let target = self.primary_index();
+		match self.wake.take_visibility() {
+			Some(VisibilityCmd::Show { position }) => {
+				let w = &mut self.desktop.windows[target];
+				w.window_shown = true;
+				if let Some(out) = &w.output {
+					if let Some((x, y)) = position {
+						out.window.set_outer_position(PhysicalPosition::new(x, y));
+					}
+					out.window.set_minimized(false);
+					out.window.set_visible(true);
+					out.window.focus_window();
+					w.dirty = true;
+					out.window.request_redraw();
+					self.restore_window_focus(target);
+					if let Err(err) = self.desktop.windows[target].arrange(&self.desktop.model) {
+						self.fail(e, err);
+						return;
+					}
+				} else {
+					w.pending_position = position;
+					if self.resumed
+						&& w.visible
+						&& let Err(err) = self.drive(e, target, None)
+					{
+						self.fail(e, err);
+						return;
+					}
+				}
+				self.sync_primary_visibility();
+			}
+			Some(VisibilityCmd::Hide) => {
+				let w = &mut self.desktop.windows[target];
+				w.window_shown = false;
+				w.focused_since_show = false;
+				w.pending_position = None;
+				w.scrubbing = None;
+				w.pointer.at = None;
+				w.pointer.press = None;
+				w.layers.press = None;
+				w.host.dismiss_popup();
+				let i = w.index();
+				w.pages[i].panes.suspend(w.output.as_ref().map(|o| o.window.as_ref()));
+				w.pages[i].form.set_active(false);
+				w.host.router.invalidate();
+				w.dirty = true;
+				if let Some(out) = &w.output {
+					let size = out.window.inner_size();
+					if size.width > 0 && size.height > 0 {
+						w.last_logical_size = Some(size.to_logical::<f64>(out.window.scale_factor()));
+					}
+					w.host.sync_ime(&w.pages[i].form, &out.window);
+					if self.wayland {
+						w.output = None;
+					} else {
+						out.window.set_visible(false);
+					}
+				}
+				self.sync_primary_visibility();
+			}
+			None => {}
 		}
 		for _ in 0..64 {
 			let Ok((addr, msg)) = self.recv.try_recv() else { return };
@@ -1426,11 +1617,11 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 	fn about_to_wait(&mut self, e: &ActiveEventLoop) {
 		let mut next = None;
 		for w in &mut self.desktop.windows {
-			if !w.visible || w.occluded {
+			if !w.visible || !w.window_shown || w.occluded {
 				continue;
 			}
 			let i = w.index();
-			if w.host.scroll_drag(&mut w.pages[i].form) {
+			if unuit_ui::__shell::scroll_drag(&mut w.host, &mut w.pages[i].form) {
 				w.redraw()
 			}
 			if let Some(t) = w.host.router.scroll_deadline() {
@@ -1539,5 +1730,21 @@ mod tests {
 		assert_eq!(f.candidate(1), Some(11));
 		w.pages[0].refresh(&11).unwrap();
 		assert_eq!(w.pages[0].form.selected(1), None);
+	}
+
+	#[test]
+	fn passive_and_retire_maintain_window_shown() {
+		let p = window(1).passive();
+		assert!(!p.window_shown);
+		assert!(!p.options.attributes.visible);
+
+		let mut w = window(2);
+		assert!(w.window_shown);
+		assert_eq!(w.last_logical_size, None);
+		w.window_shown = false;
+		w.pending_position = Some((10, 20));
+		w.retire().unwrap();
+		assert!(w.window_shown);
+		assert_eq!(w.pending_position, None);
 	}
 }

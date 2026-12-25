@@ -555,7 +555,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 							return true;
 						}
 						p.form.composing()
-					}) || p.form.sliding().is_some()
+					}) || unuit_ui::__shell::sliding(&p.form).is_some()
 						|| p.panes.busy()
 						|| w.scrubbing.is_some()
 				}) {
@@ -633,7 +633,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 							return true;
 						}
 						p.form.composing()
-					}) || p.form.sliding().is_some()
+					}) || unuit_ui::__shell::sliding(&p.form).is_some()
 						|| p.panes.busy()
 						|| w.scrubbing.is_some()
 				}) {

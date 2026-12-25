@@ -329,18 +329,15 @@ impl Ui<'_> {
 			return Err("repeat requires local fields and untargeted actions".into());
 		}
 		let mut rows: Vec<_> = items.into_iter().take(4097).collect();
-		let count = unuit_ui::Item::project(&mut rows, range)?;
+		let count = unuit_ui::__shell::project_items(&mut rows, range)?;
 		let f = self.deck.get(group).ok_or("unknown repeat pane")?;
-		if f.same_items(&rows) {
+		if unuit_ui::__shell::same_items(f, &rows) {
 			return Ok((false, count));
 		}
 		if f.composing() {
 			return Err("finish composition before replacing items".into());
 		}
-		self.deck
-			.edit(group)
-			.unwrap()
-			.repeat(group, rows, &mut self.changes.next_instance)?;
+		unuit_ui::__shell::repeat(self.deck.edit(group).unwrap(), group, rows, &mut self.changes.next_instance)?;
 		Ok((true, count))
 	}
 	/// Resolve a Changed event (including Activate) to its item and prototype ID.
@@ -427,7 +424,7 @@ impl Ui<'_> {
 			return Err("expected a checkbox binding".into());
 		}
 		let (form, id) = self.edit(key)?;
-		Ok(form.load_flag(id, on))
+		Ok(unuit_ui::__shell::load_flag(form, id, on))
 	}
 	/// Set a single selection by stable ID without synthesizing pointer input,
 	/// changing keyboard ownership or emitting a second product command.
@@ -442,7 +439,7 @@ impl Ui<'_> {
 			return Ok(false);
 		}
 		let (form, id) = self.edit(key)?;
-		Ok(form.load_row(id, row))
+		Ok(unuit_ui::__shell::load_row(form, id, row))
 	}
 	/// Content-only changes with unchanged order and metrics. Structural
 	/// changes and height changes must use edit() to invalidate the pane.
@@ -633,19 +630,22 @@ fn verify(
 		if bound.is_none_or(|v| v.id != old)
 			|| deck
 				.get(b.group)
-				.is_none_or(|f| f.index(to).is_none() || f.field(to).is_some() && f.number(to).is_none())
+				.is_none_or(|f| unuit_ui::__shell::index(f, to).is_none() || f.field(to).is_some() && f.number(to).is_none())
 		{
 			return Err(format!("#{id}: rejected connection"));
 		}
 	}
 	for &(id, from, _) in &patch.transfers {
-		if deck.get(from).is_none_or(|f| !f.movable() || f.index(id).is_none()) {
+		if deck
+			.get(from)
+			.is_none_or(|f| !unuit_ui::__shell::movable(f) || unuit_ui::__shell::index(f, id).is_none())
+		{
 			return Err("invalid source".into());
 		}
 	}
 	for id in &patch.removed {
 		if let Some(f) = deck.get(*id)
-			&& f.screen_ids().any(|k| !patch.transfers.iter().any(|m| m.0 == k && m.1 == *id))
+			&& unuit_ui::__shell::screen_ids(f).any(|k| !patch.transfers.iter().any(|m| m.0 == k && m.1 == *id))
 		{
 			return Err("panel still contains controls".into());
 		}
@@ -664,13 +664,13 @@ fn verify(
 		}
 		let f = deck.get(shape.parent).ok_or("missing pane")?;
 		if patch.transfers.iter().any(|&(_, a, b)| a == shape.parent || b == shape.parent) {
-			if !f.movable() || shape.order.is_empty() {
+			if !unuit_ui::__shell::movable(f) || shape.order.is_empty() {
 				return Err("move requires retained, independent forms".into());
 			}
-			let mut expected = f.screen_ids().collect::<Vec<_>>();
+			let mut expected = unuit_ui::__shell::screen_ids(f).collect::<Vec<_>>();
 			for &(id, from, to) in &patch.transfers {
 				if from == shape.parent {
-					if f.index(id).is_none() {
+					if unuit_ui::__shell::index(f, id).is_none() {
 						return Err("missing source control".into());
 					}
 					expected.retain(|&v| v != id)
@@ -686,7 +686,7 @@ fn verify(
 			#[cfg(not(feature = "repeat"))]
 			f.validate_order(&shape.order)?;
 			#[cfg(feature = "repeat")]
-			f.check_shape(shape, _cursor)?;
+			unuit_ui::__shell::check_shape(f, shape, _cursor)?;
 		}
 	}
 	for change in &patch.groups {
@@ -699,9 +699,9 @@ fn verify(
 		let parent = patch.transfers.iter().find(|m| m.0 == c.id).map_or(c.parent, |m| m.1);
 		let f = deck.get(parent).ok_or("missing pane")?;
 		#[cfg(feature = "repeat")]
-		let f = f.prototype();
-		if c.input_label.is_some() && !f.has_spec(c.id)
-			|| f.index(c.id).is_none()
+		let f = unuit_ui::__shell::prototype(f);
+		if c.input_label.is_some() && !unuit_ui::__shell::has_spec(f, c.id)
+			|| unuit_ui::__shell::index(f, c.id).is_none()
 			|| c.action.is_some()
 				&& !matches!(
 					f.describe(c.id),
@@ -833,7 +833,7 @@ fn commit(
 				3 => f.columns(cols.gap, cols.tracks),
 				_ => Ok(()),
 			};
-			deck.edit(g.id).unwrap().adopt_columns(f)
+			unuit_ui::__shell::adopt_columns(deck.edit(g.id).unwrap(), f)
 		}
 	}
 	#[cfg(feature = "repeat")]
@@ -841,14 +841,14 @@ fn commit(
 		let mut dirty = std::collections::BTreeSet::new();
 		for shape in patch.shapes {
 			dirty.insert(shape.parent);
-			deck.edit(shape.parent).unwrap().migrate_slots(shape, _next);
+			unuit_ui::__shell::migrate_slots(deck.edit(shape.parent).unwrap(), shape, _next);
 		}
 		for c in patch.controls {
 			dirty.insert(c.parent);
-			deck.edit(c.parent).unwrap().apply_slot(c);
+			unuit_ui::__shell::apply_slot(deck.edit(c.parent).unwrap(), c);
 		}
 		for group in dirty {
-			deck.edit(group).unwrap().refresh_instances()
+			unuit_ui::__shell::refresh_instances(deck.edit(group).unwrap())
 		}
 	}
 	#[cfg(not(feature = "repeat"))]
@@ -895,7 +895,7 @@ impl Screen {
 			if id == 0 || id >= HEADER || ids.insert(id, 0).is_some() || parent != 0 && !plan.groups.iter().any(|g| g.id == parent) {
 				return Err(format!("invalid group {id}").into());
 			}
-			for k in forms[i].screen_ids() {
+			for k in unuit_ui::__shell::screen_ids(&forms[i]) {
 				if k == 0 || k >= HEADER || ids.insert(k, id).is_some() {
 					return Err(format!("duplicate or reserved control {k}").into());
 				}
@@ -923,14 +923,14 @@ impl Screen {
 					_ => return Err(format!("unknown layout {mode}").into()),
 				}
 			};
-			if (!mode.is_empty() && forms[i].screen_ids().next().is_some())
+			if (!mode.is_empty() && unuit_ui::__shell::screen_ids(&forms[i]).next().is_some())
 				|| (flow == Flow::Leaf && children != 0)
 				|| (flow != Flow::Leaf && !mode.is_empty() && children < 2)
 			{
 				return Err(format!("invalid children for group {id}").into());
 			}
 			plan.groups.push(Group {
-				form: forms[i].screen_ids().next().is_some(),
+				form: unuit_ui::__shell::screen_ids(&forms[i]).next().is_some(),
 				id,
 				parent,
 				#[cfg(feature = "live")]
@@ -1067,7 +1067,7 @@ impl Screen {
 			renderer: super::layers::Renderer::Scoped(|s: &State<A>, site, b| layout(&s.panels[&site], b), draw::<A>),
 		});
 		for (g, f) in state.plan.groups.iter().zip(self.forms) {
-			if f.screen_ids().next().is_some() {
+			if unuit_ui::__shell::screen_ids(&f).next().is_some() {
 				page = page.pane(g.id, f)
 			}
 		}
@@ -1630,7 +1630,7 @@ mod tests {
 			assert_eq!(plan.groups[2].display_index, tab);
 			assert_eq!(plan.groups[1].active, 3);
 			let f = d.get(3).unwrap();
-			assert_eq!(f.screen_ids().next(), Some(first));
+			assert_eq!(unuit_ui::__shell::screen_ids(f).next(), Some(first));
 			assert_eq!(f.focus(), Some(6));
 			assert_eq!(f.field(6).unwrap().value(), "draft");
 		}
