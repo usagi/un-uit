@@ -100,6 +100,49 @@ impl PlacementTracker {
 	}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VisibilityAction {
+	None,
+	ShowExisting { position: Option<(i32, i32)> },
+	CreateWindow,
+	HideExisting,
+	DestroyWayland,
+}
+
+pub(crate) fn plan_visibility_cmd(cmd: VisibilityCmd, has_output: bool, resumed: bool, wayland: bool) -> VisibilityAction {
+	match cmd {
+		VisibilityCmd::Show { position } => {
+			if has_output {
+				VisibilityAction::ShowExisting { position }
+			} else if resumed {
+				VisibilityAction::CreateWindow
+			} else {
+				VisibilityAction::None
+			}
+		}
+		VisibilityCmd::Hide => {
+			if !has_output {
+				VisibilityAction::None
+			} else if wayland {
+				VisibilityAction::DestroyWayland
+			} else {
+				VisibilityAction::HideExisting
+			}
+		}
+	}
+}
+
+pub(crate) fn should_process_hidden_event(event: &WindowEvent) -> bool {
+	matches!(
+		event,
+		WindowEvent::Resized(_)
+			| WindowEvent::ScaleFactorChanged { .. }
+			| WindowEvent::Focused(false)
+			| WindowEvent::CloseRequested
+			| WindowEvent::Destroyed
+	)
+}
+
 fn should_hide_on_blur(hide_on_blur: bool, shown: bool, focused_since_show: bool) -> bool {
 	hide_on_blur && shown && focused_since_show
 }
@@ -145,6 +188,8 @@ impl<K> Options<K> {
 	}
 	/// Register a callback invoked once on window exit or suspension with the last
 	/// non-minimized window placement. Does not fire during interactive moves or resizes.
+	/// Applies to single-window `run()` / `run_with()`; currently ignored on
+	/// `shell::Desktop` windows.
 	pub fn on_placement_exit(mut self, hook: impl FnMut(WindowPlacement) + 'static) -> Self {
 		self.placement_exit = Some(Box::new(hook));
 		self
@@ -487,13 +532,15 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 				self.last_logical_size = Some(size.to_logical::<f64>(out.window.scale_factor()));
 			}
 			self.router.sync_ime(self.form, &out.window);
-			if self.wayland {
-				// Wayland's xdg_toplevel has no set_visible(false); unmap by dropping
-				// the native surface while keeping the event loop resident.
-				self.suppressed_destroy = Some(out.window.id());
-				self.output = None;
-			} else {
-				out.window.set_visible(false);
+			match plan_visibility_cmd(VisibilityCmd::Hide, true, self.resumed, self.wayland) {
+				VisibilityAction::DestroyWayland => {
+					// Wayland's xdg_toplevel has no set_visible(false); unmap by dropping
+					// the native surface while keeping the event loop resident.
+					self.suppressed_destroy = Some(out.window.id());
+					self.output = None;
+				}
+				VisibilityAction::HideExisting => out.window.set_visible(false),
+				_ => {}
 			}
 		}
 	}
@@ -582,7 +629,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 			self.hide_open_window();
 			return Ok(());
 		}
-		if !self.shown && !matches!(event, Resized(_) | ScaleFactorChanged { .. }) {
+		if !self.shown && !should_process_hidden_event(&event) {
 			return Ok(());
 		}
 		let hidden = !self.shown || self.occluded || size.width == 0 || size.height == 0 || window.is_minimized() == Some(true);
@@ -753,31 +800,36 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 	fn user_event(&mut self, events: &ActiveEventLoop, _: ()) {
 		self.pending.swap(false, Ordering::AcqRel);
 		let restored = match take_visibility_cmd(&self.visibility) {
-			Some(VisibilityCmd::Show { position }) => {
+			Some(cmd @ VisibilityCmd::Show { position }) => {
+				let action = plan_visibility_cmd(cmd, self.output.is_some(), self.resumed, self.wayland);
 				self.set_shown(true);
-				if let Some(out) = &self.output {
-					if let Some((x, y)) = position {
-						out.window.set_outer_position(PhysicalPosition::new(x, y));
+				match action {
+					VisibilityAction::ShowExisting { position } => {
+						let out = self.output.as_ref().unwrap();
+						if let Some((x, y)) = position {
+							out.window.set_outer_position(PhysicalPosition::new(x, y));
+						}
+						out.window.set_minimized(false);
+						out.window.set_visible(true);
+						out.window.focus_window();
+						let focused = out.window.has_focus();
+						self.focused_since_show = focused;
+						self.router.active_mut(self.form).set_active(focused);
+						self.router.sync_ime(self.form, &out.window);
+						self.dirty = true;
+						true
 					}
-					out.window.set_minimized(false);
-					out.window.set_visible(true);
-					out.window.focus_window();
-					let focused = out.window.has_focus();
-					self.focused_since_show = focused;
-					self.router.active_mut(self.form).set_active(focused);
-					self.router.sync_ime(self.form, &out.window);
-					self.dirty = true;
-					true
-				} else {
-					self.pending_position = position;
-					if self.resumed {
+					VisibilityAction::CreateWindow => {
+						self.pending_position = position;
 						if let Err(e) = self.open(events) {
 							self.error = Some(e);
 							events.exit();
 							return;
 						}
 						true
-					} else {
+					}
+					_ => {
+						self.pending_position = position;
 						false
 					}
 				}
@@ -892,20 +944,67 @@ mod tests {
 		assert_eq!(take_visibility_cmd(&slot), None);
 
 		store_visibility_cmd(&slot, VisibilityCmd::Hide);
-		store_visibility_cmd(&slot, VisibilityCmd::Show { position: Some((100, 200)) });
+		store_visibility_cmd(
+			&slot,
+			VisibilityCmd::Show {
+				position: Some((100, 200)),
+			},
+		);
 		assert_eq!(
 			take_visibility_cmd(&slot),
-			Some(VisibilityCmd::Show { position: Some((100, 200)) })
+			Some(VisibilityCmd::Show {
+				position: Some((100, 200))
+			})
 		);
 
-		store_visibility_cmd(&slot, VisibilityCmd::Show { position: Some((100, 200)) });
+		store_visibility_cmd(
+			&slot,
+			VisibilityCmd::Show {
+				position: Some((100, 200)),
+			},
+		);
 		store_visibility_cmd(&slot, VisibilityCmd::Show { position: None });
 		assert_eq!(take_visibility_cmd(&slot), Some(VisibilityCmd::Show { position: None }));
 		assert_eq!(take_visibility_cmd(&slot), None);
 	}
 
 	#[test]
-	fn visibility_flag_matches_initial_and_updates() {
+	fn visibility_state_machine_transitions() {
+		// Initial hidden before resume: Show queues without creating a window.
+		assert_eq!(
+			plan_visibility_cmd(VisibilityCmd::Show { position: Some((10, 20)) }, false, false, true),
+			VisibilityAction::None
+		);
+		// After resume on Wayland without output: Show creates the window.
+		assert_eq!(
+			plan_visibility_cmd(VisibilityCmd::Show { position: Some((10, 20)) }, false, true, true),
+			VisibilityAction::CreateWindow
+		);
+		// Hide destroys on Wayland and hides in place on Win32/X11.
+		assert_eq!(
+			plan_visibility_cmd(VisibilityCmd::Hide, true, true, true),
+			VisibilityAction::DestroyWayland
+		);
+		assert_eq!(
+			plan_visibility_cmd(VisibilityCmd::Hide, true, true, false),
+			VisibilityAction::HideExisting
+		);
+		assert_eq!(plan_visibility_cmd(VisibilityCmd::Hide, false, true, true), VisibilityAction::None);
+		// Existing output is shown in place with requested position.
+		assert_eq!(
+			plan_visibility_cmd(VisibilityCmd::Show { position: Some((40, 50)) }, true, true, false),
+			VisibilityAction::ShowExisting { position: Some((40, 50)) }
+		);
+		// Hidden event filter allows lifecycle/resize events and blocks input/redraw.
+		assert!(should_process_hidden_event(&WindowEvent::CloseRequested));
+		assert!(should_process_hidden_event(&WindowEvent::Destroyed));
+		assert!(should_process_hidden_event(&WindowEvent::Focused(false)));
+		assert!(should_process_hidden_event(&WindowEvent::Resized(winit::dpi::PhysicalSize::new(
+			320, 240
+		))));
+		assert!(!should_process_hidden_event(&WindowEvent::Focused(true)));
+		assert!(!should_process_hidden_event(&WindowEvent::RedrawRequested));
+		// Wake flag tracks logical visibility updates.
 		let flag = Arc::new(AtomicBool::new(false));
 		assert!(!flag.load(Ordering::Acquire));
 		flag.store(true, Ordering::Release);

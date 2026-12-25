@@ -1166,7 +1166,13 @@ mod tests {
 		ws.set_tab_dirty(1, true);
 		let mut router = Router::default();
 		// 112 DIP / 4 tabs = 28 DIP per tab, leaving 0 DIP after inset + padding + dirty dot.
-		let res = ws.paint(&mut root, &mut router, unuit::area(0., 0., 112., 200.), &mut NarrowTestSurface, None);
+		let res = ws.paint(
+			&mut root,
+			&mut router,
+			unuit::area(0., 0., 112., 200.),
+			&mut NarrowTestSurface,
+			None,
+		);
 		assert!(res.is_ok(), "narrow folder tabs must not error: {res:?}");
 		// Even narrower (56 DIP / 4 tabs = 14 DIP per tab) stays safe.
 		let res2 = ws.paint(&mut root, &mut router, unuit::area(0., 0., 56., 200.), &mut NarrowTestSurface, None);
@@ -1187,16 +1193,31 @@ mod tests {
 		let folder_h = ws.height(400.);
 		assert_eq!(folder_h, crate::tab_sheet::TabSheetSpec::default().tab_height);
 		let mut router = Router::default();
-		ws.paint(&mut root, &mut router, unuit::area(0., 0., 400., 300.), &mut NarrowTestSurface, None)
-			.unwrap();
+		ws.paint(
+			&mut root,
+			&mut router,
+			unuit::area(0., 0., 400., 300.),
+			&mut NarrowTestSurface,
+			None,
+		)
+		.unwrap();
 		assert_eq!(ws.bar.height, folder_h);
 
 		// With toolbar, resting height equals tab_h + 4 + tools_height (no wrapped-tab gap).
 		ws.toolbar([Tool::new(Action::new(50, "Run"), 72., 1).unwrap()]).unwrap();
 		let folder_tools_h = ws.height(400.);
-		assert_eq!(folder_tools_h, crate::tab_sheet::TabSheetSpec::default().tab_height + 4. + STEP + 6.);
-		ws.paint(&mut root, &mut router, unuit::area(0., 0., 400., 300.), &mut NarrowTestSurface, None)
-			.unwrap();
+		assert_eq!(
+			folder_tools_h,
+			crate::tab_sheet::TabSheetSpec::default().tab_height + 4. + STEP + 6.
+		);
+		ws.paint(
+			&mut root,
+			&mut router,
+			unuit::area(0., 0., 400., 300.),
+			&mut NarrowTestSurface,
+			None,
+		)
+		.unwrap();
 		assert_eq!(ws.bar.height, folder_tools_h);
 		// F6 lands on Tab 0 first even when toolbar is present.
 		assert_eq!(ws.step(false), Some(Slot::Tab(0)));

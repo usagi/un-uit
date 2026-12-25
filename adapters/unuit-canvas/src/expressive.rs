@@ -166,14 +166,7 @@ fn polyline_clip_bounds(canvas: &Canvas<'_>, points: &[PolyPoint], pad: f32) -> 
 /// Rasterize nearest-segment squared distance and parameter `u` using exact convex
 /// capsule scanline spans in `f64` geometry and a generation-stamped scratch buffer
 /// (zero per-frame allocations once warmed up and zero full-buffer clears).
-fn rasterize_polyline(
-	points: &[PolyPoint],
-	seg_count: usize,
-	cutoff: f32,
-	scale: f32,
-	clip: [usize; 4],
-	scratch: &mut PolyScratch,
-) -> u32 {
+fn rasterize_polyline(points: &[PolyPoint], seg_count: usize, cutoff: f32, scale: f32, clip: [usize; 4], scratch: &mut PolyScratch) -> u32 {
 	let [l, t, r, bottom] = clip;
 	let bw = r - l;
 	let bh = bottom - t;
@@ -251,7 +244,7 @@ fn rasterize_polyline(
 							x_max = x_max.max(ix);
 						}
 					}
-				} else if (py - ay).abs() <= cutoff64 {
+				} else if py >= ay.min(by) - cutoff64 && py <= ay.max(by) + cutoff64 {
 					x_min = x_min.min(ax.min(bx));
 					x_max = x_max.max(ax.max(bx));
 				}
@@ -585,7 +578,14 @@ impl Canvas<'_> {
 		let seg_count = if closed { points.len() } else { points.len() - 1 };
 		let inv_scale = 1. / self.scale;
 		let cutoff = half + 0.5 * inv_scale;
-		let cur_gen = rasterize_polyline(points, seg_count, cutoff, self.scale, [l, t, r, bottom], &mut self.fonts.poly_scratch);
+		let cur_gen = rasterize_polyline(
+			points,
+			seg_count,
+			cutoff,
+			self.scale,
+			[l, t, r, bottom],
+			&mut self.fonts.poly_scratch,
+		);
 		let bw = r - l;
 		let cells = &self.fonts.poly_scratch.cells;
 		for y in t..bottom {
@@ -635,7 +635,14 @@ impl Canvas<'_> {
 		};
 		let seg_count = if closed { points.len() } else { points.len() - 1 };
 		let inv_r = 1. / radius;
-		let cur_gen = rasterize_polyline(points, seg_count, radius, self.scale, [l, t, r, bottom], &mut self.fonts.poly_scratch);
+		let cur_gen = rasterize_polyline(
+			points,
+			seg_count,
+			radius,
+			self.scale,
+			[l, t, r, bottom],
+			&mut self.fonts.poly_scratch,
+		);
 		let bw = r - l;
 		let cells = &self.fonts.poly_scratch.cells;
 		for y in t..bottom {
@@ -773,7 +780,15 @@ mod tests {
 		(d as f32, u as f32)
 	}
 
-	fn ref_polyline_alpha(pixels: &mut [u32], width: usize, scale: f32, clip: [usize; 4], points: &[PolyPoint], thickness: f32, closed: bool) {
+	fn ref_polyline_alpha(
+		pixels: &mut [u32],
+		width: usize,
+		scale: f32,
+		clip: [usize; 4],
+		points: &[PolyPoint],
+		thickness: f32,
+		closed: bool,
+	) {
 		let [l, t, r, bottom] = clip;
 		let half = thickness * 0.5;
 		let seg_count = if closed { points.len() } else { points.len() - 1 };
@@ -982,9 +997,7 @@ mod tests {
 		] {
 			let mut fd = vec![0x000000; 24 * 24];
 			let mut pd = vec![0x000000; 24 * 24];
-			Canvas::new(&mut fd, 24, 1., &mut fonts)
-				.unwrap()
-				.polyline_alpha(&diag, 2., false);
+			Canvas::new(&mut fd, 24, 1., &mut fonts).unwrap().polyline_alpha(&diag, 2., false);
 			Canvas::new(&mut pd, 24, 1., &mut fonts)
 				.unwrap()
 				.clipped(area(6., 6., 10., 10.), |c| c.polyline_alpha(&diag, 2., false))
@@ -1034,6 +1047,96 @@ mod tests {
 		assert!(fonts.poly_scratch.cells.capacity() > 0);
 		fonts.clear();
 		assert_eq!(fonts.poly_scratch.cells.capacity(), 0);
+	}
+
+	#[test]
+	fn polyline_shallow_extreme_diagonal_renders_and_clips_consistently() {
+		let mut fonts = Fonts::empty_for_test();
+		let pts_fwd = [
+			PolyPoint {
+				x: -1.0e20,
+				y: 0.0,
+				color: 0xff0000,
+				alpha: 1.0,
+			},
+			PolyPoint {
+				x: 1.0e20,
+				y: 20.0,
+				color: 0x00ff00,
+				alpha: 1.0,
+			},
+		];
+		let pts_rev = [
+			PolyPoint {
+				x: 1.0e20,
+				y: 20.0,
+				color: 0x00ff00,
+				alpha: 1.0,
+			},
+			PolyPoint {
+				x: -1.0e20,
+				y: 0.0,
+				color: 0xff0000,
+				alpha: 1.0,
+			},
+		];
+		let clip = area(6.0, 6.0, 12.0, 12.0);
+		for pts in [&pts_fwd[..], &pts_rev[..]] {
+			let mut full_alpha = vec![0x101010u32; 24 * 24];
+			let mut part_alpha = vec![0x101010u32; 24 * 24];
+			let mut full_add = vec![0x101010u32; 24 * 24];
+			let mut part_add = vec![0x101010u32; 24 * 24];
+
+			Canvas::new(&mut full_alpha, 24, 1.0, &mut fonts)
+				.unwrap()
+				.polyline_alpha(pts, 2.0, false);
+			Canvas::new(&mut part_alpha, 24, 1.0, &mut fonts)
+				.unwrap()
+				.clipped(clip, |c| c.polyline_alpha(pts, 2.0, false))
+				.unwrap();
+			Canvas::new(&mut full_add, 24, 1.0, &mut fonts)
+				.unwrap()
+				.polyline_additive(pts, 2.0, 1.0, false);
+			Canvas::new(&mut part_add, 24, 1.0, &mut fonts)
+				.unwrap()
+				.clipped(clip, |c| c.polyline_additive(pts, 2.0, 1.0, false))
+				.unwrap();
+
+			// Pixel (10, 10) has center (10.5, 10.5), distance ~0.5 from y = 10.
+			assert_ne!(full_alpha[10 * 24 + 10], 0x101010);
+			assert_ne!(full_add[10 * 24 + 10], 0x101010);
+			for y in 6..18 {
+				for x in 6..18 {
+					let idx = y * 24 + x;
+					assert_eq!(part_alpha[idx], full_alpha[idx], "alpha mismatch at ({x}, {y})");
+					assert_eq!(part_add[idx], full_add[idx], "add mismatch at ({x}, {y})");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn poly_scratch_small_streak_hysteresis() {
+		let mut scratch = PolyScratch::default();
+		let _ = scratch.begin(1_048_577);
+		let initial_cap = scratch.cells.capacity();
+		assert!(initial_cap > 1_048_576);
+		// 7 small calls keep capacity.
+		for _ in 0..7 {
+			let _ = scratch.begin(1024);
+			assert!(scratch.cells.capacity() > 1_048_576);
+		}
+		// Large call resets the streak.
+		let _ = scratch.begin(300_000);
+		assert!(scratch.cells.capacity() > 1_048_576);
+		// 7 more small calls still keep capacity.
+		for _ in 0..7 {
+			let _ = scratch.begin(1024);
+			assert!(scratch.cells.capacity() > 1_048_576);
+		}
+		// 8th small call shrinks capacity below the threshold.
+		let _ = scratch.begin(1024);
+		assert!(scratch.cells.capacity() <= 1024);
 	}
 
 	#[test]

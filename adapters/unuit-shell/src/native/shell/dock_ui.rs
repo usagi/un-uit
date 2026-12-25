@@ -527,6 +527,39 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 			&& w.pages[0].composition.is_some()
 			&& w.output.as_ref().is_some_and(|o| o.window.is_minimized() != Some(true))
 	}
+	#[cfg(test)]
+	pub(super) fn seed_dock_capture(&mut self, i: usize, at: (f32, f32)) {
+		let host = self.dock.as_mut().unwrap();
+		host.capture = Some((i, at));
+		host.last = Some((i, at));
+	}
+	#[cfg(test)]
+	pub(super) fn has_dock_state(&self) -> bool {
+		self.dock.as_ref().is_some_and(|h| h.capture.is_some() || h.last.is_some())
+	}
+	pub(super) fn cancel_dock(&mut self, i: usize) {
+		let Some(host) = self.dock.as_mut() else { return };
+		if host.last.is_some_and(|(k, _)| k == i) {
+			host.last = None;
+		}
+		if let Some((src, _)) = host.capture.take() {
+			let w = &self.windows[src];
+			host.handler.send(
+				&mut self.model,
+				w.id,
+				w.layers.viewport,
+				DockEvent::Pointer {
+					group: host.shift,
+					desktop: None,
+					pointer: Pointer {
+						phase: Phase::Cancel,
+						at: None,
+						delta: [0., 0.],
+					},
+				},
+			);
+		}
+	}
 	pub(super) fn route_dock(&mut self, i: usize, event: &WindowEvent) -> Option<bool> {
 		let host = self.dock.as_mut()?;
 		let captured = host.capture.is_some();

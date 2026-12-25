@@ -469,6 +469,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 		self.hide();
 		self.window_shown = self.options.attributes.visible && !self.passive;
 		self.focused_since_show = false;
+		self.last_logical_size = None;
 		self.pending_position = None;
 		self.notified = false;
 		self.generation = self.generation.checked_add(1).ok_or("window generation exhausted")?;
@@ -772,14 +773,28 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 			return false;
 		}
 		if join {
-			if main.output.is_none() || child.output.is_none() {
+			if !main.window_shown || !child.window_shown || main.output.is_none() || child.output.is_none() {
 				return false;
 			}
 			let out = main.rebind(None);
 			child.rebind(out);
+			child.window_shown = main.window_shown;
+			child.focused_since_show = main.focused_since_show;
+			child.last_logical_size = main.last_logical_size;
+			child.pending_position = main.pending_position;
+			main.focused_since_show = false;
+			main.pending_position = None;
 		} else {
 			let out = child.rebind(None);
 			main.rebind(out);
+			main.window_shown = child.window_shown;
+			main.focused_since_show = child.focused_since_show;
+			main.last_logical_size = child.last_logical_size;
+			main.pending_position = child.pending_position;
+			child.window_shown = !child.passive;
+			child.focused_since_show = false;
+			child.last_logical_size = None;
+			child.pending_position = None;
 		}
 		child.joined = join;
 		true
@@ -930,6 +945,10 @@ struct Runner<S, K, M, F> {
 	wayland: bool,
 }
 
+fn should_reopen_window_on_effect_open(visible: bool, has_output: bool, is_suspended_main: bool, resumed: bool) -> bool {
+	visible && !has_output && !is_suspended_main && resumed
+}
+
 impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, Signal<K, M>, ReplyTo<K, M>) -> Result<Effect<K>>>
 	Runner<S, K, M, F>
 {
@@ -960,11 +979,9 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			self.desktop.windows[i].focused_since_show = true;
 		}
 		if !self.desktop.windows[i].window_shown
-			&& event.is_some()
-			&& !matches!(
-				event,
-				Some(WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(false))
-			) {
+			&& let Some(ev) = event.as_ref()
+			&& !should_process_hidden_event(ev)
+		{
 			return Ok(());
 		}
 		if let Some(ev) = event.as_ref()
@@ -1242,6 +1259,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				Response::Keep
 			},
 		};
+		let opened = event.is_none();
 		if let Some(event) = event {
 			driver.dispatch(events, event)?
 		} else {
@@ -1274,7 +1292,8 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 		w.occluded = occluded;
 		w.frames = frames;
 		w.output = output;
-		if was_shown && !w.window_shown {
+		let just_hidden = was_shown && !w.window_shown;
+		if just_hidden {
 			page.panes.suspend(w.output.as_ref().map(|o| o.window.as_ref()));
 		}
 		if i == primary_idx {
@@ -1292,6 +1311,19 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			{
 				o.window.request_redraw()
 			}
+		}
+		if just_hidden {
+			let (model, windows) = (&mut self.desktop.model, &mut self.desktop.windows);
+			let w = &mut windows[i];
+			let idx = w.index();
+			if let Some(input) = &mut w.pages[idx].input {
+				input.reset(model);
+			}
+			self.desktop.cancel_dock(i);
+		}
+		if opened {
+			self.restore_window_focus(i);
+			self.desktop.windows[i].arrange(&self.desktop.model)?;
 		}
 		if let Some(s) = signal {
 			self.react(events, i, s)?
@@ -1380,6 +1412,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				} else {
 					raw_index
 				};
+				let is_suspended_main = index == 0 && self.desktop.windows.iter().any(|c| c.joined);
 				let child = &mut self.desktop.windows[index];
 				if child.satellite.is_some() {
 					return Err("open a satellite via its model".into());
@@ -1392,7 +1425,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 					if self.resumed {
 						self.drive(events, index, None)?;
 					}
-				} else if child.output.is_none() && !child.joined && self.resumed {
+				} else if should_reopen_window_on_effect_open(child.visible, child.output.is_some(), is_suspended_main, self.resumed) {
 					child.window_shown = !child.passive;
 					self.drive(events, index, None)?;
 				} else if !child.passive
@@ -1441,6 +1474,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 						other.redraw()
 					}
 				}
+				self.sync_primary_visibility();
 			}
 			Effect::Quit => events.exit(),
 		}
@@ -1499,37 +1533,47 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 		self.wake.pending.swap(false, Ordering::AcqRel);
 		let target = self.primary_index();
 		match self.wake.take_visibility() {
-			Some(VisibilityCmd::Show { position }) => {
+			Some(cmd @ VisibilityCmd::Show { position }) => {
+				let action = plan_visibility_cmd(cmd, self.desktop.windows[target].output.is_some(), self.resumed, self.wayland);
 				let w = &mut self.desktop.windows[target];
 				w.window_shown = true;
-				if let Some(out) = &w.output {
-					if let Some((x, y)) = position {
-						out.window.set_outer_position(PhysicalPosition::new(x, y));
+				match action {
+					VisibilityAction::ShowExisting { position } => {
+						let out = w.output.as_ref().unwrap();
+						if let Some((x, y)) = position {
+							out.window.set_outer_position(PhysicalPosition::new(x, y));
+						}
+						out.window.set_minimized(false);
+						out.window.set_visible(true);
+						out.window.focus_window();
+						w.dirty = true;
+						out.window.request_redraw();
+						self.restore_window_focus(target);
+						if let Err(err) = self.desktop.windows[target].arrange(&self.desktop.model) {
+							self.fail(e, err);
+							return;
+						}
 					}
-					out.window.set_minimized(false);
-					out.window.set_visible(true);
-					out.window.focus_window();
-					w.dirty = true;
-					out.window.request_redraw();
-					self.restore_window_focus(target);
-					if let Err(err) = self.desktop.windows[target].arrange(&self.desktop.model) {
-						self.fail(e, err);
-						return;
+					VisibilityAction::CreateWindow => {
+						w.pending_position = position;
+						if w.visible
+							&& let Err(err) = self.drive(e, target, None)
+						{
+							self.fail(e, err);
+							return;
+						}
 					}
-				} else {
-					w.pending_position = position;
-					if self.resumed
-						&& w.visible
-						&& let Err(err) = self.drive(e, target, None)
-					{
-						self.fail(e, err);
-						return;
+					_ => {
+						w.pending_position = position;
 					}
 				}
 				self.sync_primary_visibility();
 			}
 			Some(VisibilityCmd::Hide) => {
-				let w = &mut self.desktop.windows[target];
+				self.desktop.cancel_dock(target);
+				let idx = self.desktop.windows[target].index();
+				let (model, windows) = (&mut self.desktop.model, &mut self.desktop.windows);
+				let w = &mut windows[target];
 				w.window_shown = false;
 				w.focused_since_show = false;
 				w.pending_position = None;
@@ -1538,9 +1582,11 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				w.pointer.press = None;
 				w.layers.press = None;
 				w.host.dismiss_popup();
-				let i = w.index();
-				w.pages[i].panes.suspend(w.output.as_ref().map(|o| o.window.as_ref()));
-				w.pages[i].form.set_active(false);
+				if let Some(input) = &mut w.pages[idx].input {
+					input.reset(model);
+				}
+				w.pages[idx].panes.suspend(w.output.as_ref().map(|o| o.window.as_ref()));
+				w.pages[idx].form.set_active(false);
 				w.host.router.invalidate();
 				w.dirty = true;
 				if let Some(out) = &w.output {
@@ -1548,11 +1594,11 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 					if size.width > 0 && size.height > 0 {
 						w.last_logical_size = Some(size.to_logical::<f64>(out.window.scale_factor()));
 					}
-					w.host.sync_ime(&w.pages[i].form, &out.window);
-					if self.wayland {
-						w.output = None;
-					} else {
-						out.window.set_visible(false);
+					w.host.sync_ime(&w.pages[idx].form, &out.window);
+					match plan_visibility_cmd(VisibilityCmd::Hide, true, self.resumed, self.wayland) {
+						VisibilityAction::DestroyWayland => w.output = None,
+						VisibilityAction::HideExisting => out.window.set_visible(false),
+						_ => {}
 					}
 				}
 				self.sync_primary_visibility();
@@ -1743,8 +1789,91 @@ mod tests {
 		assert_eq!(w.last_logical_size, None);
 		w.window_shown = false;
 		w.pending_position = Some((10, 20));
+		w.last_logical_size = Some(LogicalSize::new(640., 480.));
 		w.retire().unwrap();
 		assert!(w.window_shown);
 		assert_eq!(w.pending_position, None);
+		assert_eq!(w.last_logical_size, None);
+	}
+
+	#[test]
+	fn desktop_effect_open_allows_reopening_joined_hidden_window() {
+		// Joined child with output == None (e.g. hidden on Wayland) must reopen.
+		assert!(should_reopen_window_on_effect_open(true, false, false, true));
+		// Suspended main window while a child is joined must NOT open a duplicate window.
+		assert!(!should_reopen_window_on_effect_open(true, false, true, true));
+		// Existing output or not-yet-resumed loop does not recreate.
+		assert!(!should_reopen_window_on_effect_open(true, true, false, true));
+		assert!(!should_reopen_window_on_effect_open(true, false, false, false));
+		assert!(!should_reopen_window_on_effect_open(false, false, false, true));
+	}
+
+	#[test]
+	fn desktop_hide_resets_custom_view_input_and_cancels_dock() {
+		use super::dock_ui::DockEvent;
+		use std::sync::{Arc, Mutex};
+		type Events = Arc<Mutex<Vec<ViewInput>>>;
+		fn view_handler(m: &mut Events, _id: u32, _b: Bounds, e: ViewInput) -> bool {
+			m.lock().unwrap().push(e);
+			true
+		}
+		fn dock_handler(_m: &mut Events, _id: u32, _b: Bounds, e: DockEvent) -> bool {
+			matches!(e, DockEvent::Pointer { .. })
+		}
+		let events = Events::default();
+		let p = Page::new(1, Form::new([Control::button(1)]).unwrap()).view_input(view_handler);
+		let mut d = Desktop::new(events.clone(), WindowSpec::new(10, Options::new("Main", 320), p)).dock_events(dock_handler);
+		d.prepare().unwrap();
+		let layout = Layout {
+			form: area(0., 0., 100., 100.),
+			form_revision: 0,
+			layers: vec![Layer::new(99, area(0., 0., 200., 200.), 1).interactive(1)],
+		};
+		// Test Route::reset directly (keep #![forbid(unsafe_code)]).
+		let mut route = view_input::Route::new(view_handler);
+		let (_, _) = route.tab(&mut d.model, &layout, false, true);
+		assert!(route.focused());
+		assert!(route.reset(&mut d.model));
+		assert!(!route.focused());
+		assert!(events.lock().unwrap().contains(&ViewInput::Focus(false)));
+		// Test cancel_dock clears active capture and last pointer.
+		d.seed_dock_capture(0, (10., 20.));
+		assert!(d.has_dock_state());
+		d.cancel_dock(0);
+		assert!(!d.has_dock_state());
+	}
+
+	#[test]
+	fn desktop_transfer_screen_rejects_hidden_or_outputless_windows() {
+		let mut d = Desktop::new(0, window(10)).window(window(11));
+		d.prepare().unwrap();
+		d.windows[0].visible = true;
+		d.windows[1].visible = true;
+		// Both lack Output -> Join must be rejected uniformly across backends.
+		assert!(!d.transfer_screen(1, true));
+		// Even with flags toggled, missing Output blocks Join.
+		d.windows[0].window_shown = false;
+		assert!(!d.transfer_screen(1, true));
+	}
+
+	#[test]
+	fn desktop_hidden_close_requested_and_suspend_generation() {
+		assert!(should_process_hidden_event(&WindowEvent::CloseRequested));
+		assert!(should_process_hidden_event(&WindowEvent::Destroyed));
+		let mut d = Desktop::new(0, window(10)).window(window(11));
+		d.prepare().unwrap();
+		d.windows[1].visible = true;
+		let addr = d.windows[1].address();
+		// Suspend (hide without retiring) preserves logical visibility & Address generation.
+		d.windows[1].hide();
+		d.windows[1].visible = true;
+		assert_eq!(d.target(addr), Some(1));
+		// Retire increments generation and resets last_logical_size.
+		d.windows[1].last_logical_size = Some(LogicalSize::new(500., 400.));
+		d.windows[1].retire().unwrap();
+		assert_eq!(d.windows[1].last_logical_size, None);
+		d.windows[1].visible = true;
+		assert_eq!(d.target(addr), None);
+		assert_eq!(d.target(d.windows[1].address()), Some(1));
 	}
 }

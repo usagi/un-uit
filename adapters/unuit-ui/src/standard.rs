@@ -24,8 +24,9 @@ impl<T: Prepared> Prepared for std::sync::Arc<T> {
 /// be shared cache handles. Clip text to the viewport after applying scroll.
 pub trait Surface {
 	type Text: Prepared;
-	/// Intersect with the current clip, restoring it on return. Required only
-	/// for scrollable content. Do not silently draw outside an unsupported clip.
+	/// Intersect with the current clip, restoring it on return. Required for
+	/// scrollable content and clipped workspace visuals (such as
+	/// `TabStyle::Folder` tabs). Do not silently draw outside an unsupported clip.
 	fn clipped<R>(&mut self, _: Bounds, _draw: impl FnOnce(&mut Self) -> R) -> Result<R, Error>
 	where
 		Self: Sized,
