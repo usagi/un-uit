@@ -1,4 +1,6 @@
-//! Single native CPU windowing host for UN-UIT 2.0.
+//! Single native CPU windowing host for UN-UIT 3.0.
+//!
+//! Upgrading from `2.x`? See the [3.0 migration guide](https://github.com/usagi/un-uit/blob/main/MIGRATION-3.0.md).
 //!
 //! Provides event-driven single-window hosting (`run`, `run_system`,
 //! `run_dialogs`, `Options`, `Wake` with `bring_to_front`, `WindowPlacement`),

@@ -520,8 +520,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 		self
 	}
 	fn eligible(w: &WindowSpec<S, K>) -> bool {
-		w.visible
-			&& !w.present.occluded
+		w.is_displayed()
 			&& !w.passive
 			&& w.index() == 0
 			&& w.pages[0].composition.is_some()
@@ -713,7 +712,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 			{
 				let x = o.x as f64 + at.0 as f64 * z;
 				let y = o.y as f64 + at.1 as f64 * z;
-				if self.windows.iter().filter(|w| w.visible).all(|w| {
+				if self.windows.iter().filter(|w| w.is_displayed()).all(|w| {
 					let Some(w) = w.present.output.as_ref().map(|o| &o.window) else {
 						return false;
 					};

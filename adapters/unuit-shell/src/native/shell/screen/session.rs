@@ -89,11 +89,7 @@ impl Session {
 				if desktop.model.changes.project.is_some() && matches!(signal, Signal::Message(_)) {
 					let list = &mut desktop.model.changes.visible;
 					list.clear();
-					for w in desktop
-						.windows
-						.iter()
-						.filter(|w| w.visible && !w.present.occluded && w.present.output.is_some())
-					{
+					for w in desktop.windows.iter().filter(|w| w.is_displayed()) {
 						let site = (w.id, w.pages[w.index()].id);
 						if let Some(layout) = &w.layers.layout {
 							for v in &desktop.model.panels[&site].plan.views {
@@ -278,7 +274,7 @@ fn apply_batch<A: Application>(desktop: &mut Desktop<State<A>, Id>, batch: &prev
 	// Commit only after all documents and the window transfer have passed preflight.
 	if let Some((id, join)) = batch.placement {
 		let k = desktop.windows.iter().position(|w| w.id == id).ok_or("unknown window")?;
-		if k == 0 || desktop.windows[k].generation == u64::MAX || !desktop.transfer_screen(k, join) {
+		if k == 0 || desktop.windows[k].generation == u64::MAX || !desktop.transfer_screen(k, join, None) {
 			return Err("window transfer refused".into());
 		}
 		desktop.windows[k].generation += 1;
@@ -901,7 +897,7 @@ mod tests {
 		d.windows[1].navigate(&d.model, None).unwrap();
 		assert_eq!(d.target(before), None);
 		let current = d.windows[1].address();
-		d.windows[1].retire().unwrap();
+		d.windows[1].retire(None).unwrap();
 		d.windows[1].visible = true;
 		assert_eq!(d.target(current), None);
 	}

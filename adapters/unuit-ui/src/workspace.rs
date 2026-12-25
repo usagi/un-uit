@@ -219,7 +219,7 @@ impl<K: Copy + Eq> Workspace<K> {
 		}
 	}
 	pub fn with_tab_style(mut self, style: TabStyle) -> Self {
-		self.tab_style = style;
+		self.set_tab_style(style);
 		self
 	}
 	pub fn set_tab_style(&mut self, style: TabStyle) {
@@ -233,9 +233,7 @@ impl<K: Copy + Eq> Workspace<K> {
 	}
 	/// Configure custom connected folder-tab geometry when valid.
 	pub fn with_tab_sheet_spec(mut self, spec: crate::tab_sheet::TabSheetSpec) -> Self {
-		if spec.is_valid() {
-			self.tab_sheet_spec = spec;
-		}
+		let _ = self.set_tab_sheet_spec(spec);
 		self
 	}
 	/// Replace folder-tab geometry metrics, returning `false` if `spec` is invalid.
@@ -443,11 +441,9 @@ impl<K: Copy + Eq> Workspace<K> {
 		let mut bar = Bar::default();
 		if self.tab_style == TabStyle::Folder && !self.pages.is_empty() {
 			let raw_h = self.tab_sheet_spec.tab_height;
-			let tab_h = if self.scale != 1. {
-				(raw_h * self.scale).round() / self.scale
-			} else {
-				raw_h
-			};
+			// compute_snapped rounds (bounds.y + tab_height) to physical pixels, which can
+			// extend strip_bottom - bounds.y by up to 0.5 / scale for arbitrary bounds.y.
+			let tab_h = raw_h + 0.5 / self.scale;
 			if self.tools.is_empty() {
 				tab_h
 			} else {
@@ -697,6 +693,7 @@ impl<K: Copy + Eq> Workspace<K> {
 		let style = back.unwrap_or(router.style);
 		if let Some(ref l) = folder_layout {
 			let colors = style.field.colors;
+			let border = l.spec().border_width;
 			// Pass 1: recessed inactive ears behind the sheet top border.
 			for ear in l.ears() {
 				if ear.active {
@@ -711,7 +708,9 @@ impl<K: Copy + Eq> Workspace<K> {
 				let tall = ear.visual.local(0., 0., ear.visual.w, ear.visual.h + r);
 				s.clipped(ear.visual, |s| {
 					s.rect(tall, r, fill, 0.);
-					s.rect(tall, r, colors.border, 1.);
+					if border > 0. {
+						s.rect(tall, r, colors.border, border);
+					}
 				})?;
 				if focus {
 					s.rect(ear.visual.inset(2., 2.), (ear.radii[0] - 2.).max(0.), colors.focus, 1.5);
@@ -719,10 +718,36 @@ impl<K: Copy + Eq> Workspace<K> {
 				let ink = if enabled { colors.text } else { colors.muted };
 				Self::paint_ear_label(s, ear, &self.pages[ear.index].label, self.pages[ear.index].dirty, ink, style)?;
 			}
-			// Pass 2: connected sheet body.
+			// Pass 2: connected sheet body (per-corner radii when flattened/asymmetric).
 			let sheet = l.sheet();
-			s.rect(sheet, l.sheet_radii()[2], colors.fill, 0.);
-			s.rect(sheet, l.sheet_radii()[2], colors.border, 1.);
+			let radii = l.sheet_radii();
+			if radii[0] == radii[1] && radii[1] == radii[2] && radii[2] == radii[3] {
+				s.rect(sheet, radii[0], colors.fill, 0.);
+				if border > 0. {
+					s.rect(sheet, radii[0], colors.border, border);
+				}
+			} else {
+				let snap = |v: f32| (v * scale).round() / scale;
+				let mx = snap(sheet.x + sheet.w * 0.5).clamp(sheet.x, sheet.right());
+				let my = snap(sheet.y + sheet.h * 0.5).clamp(sheet.y, sheet.bottom());
+				let max_r = (sheet.w * 0.5).min(sheet.h * 0.5);
+				let quads = [
+					(unuit::area(sheet.x, sheet.y, mx - sheet.x, my - sheet.y), radii[0].min(max_r)),
+					(unuit::area(mx, sheet.y, sheet.right() - mx, my - sheet.y), radii[1].min(max_r)),
+					(unuit::area(mx, my, sheet.right() - mx, sheet.bottom() - my), radii[2].min(max_r)),
+					(unuit::area(sheet.x, my, mx - sheet.x, sheet.bottom() - my), radii[3].min(max_r)),
+				];
+				for (clip, r) in quads {
+					if clip.w > 0. && clip.h > 0. {
+						s.clipped(clip, |s| {
+							s.rect(sheet, r, colors.fill, 0.);
+							if border > 0. {
+								s.rect(sheet, r, colors.border, border);
+							}
+						})?;
+					}
+				}
+			}
 			// Pass 3: active ear + horizontal seam bridge + accent bar.
 			if let Some(ear) = l.active_ear() {
 				let slot = Slot::Tab(ear.index);
@@ -732,7 +757,9 @@ impl<K: Copy + Eq> Workspace<K> {
 				let tall = ear.visual.local(0., 0., ear.visual.w, ear.visual.h + r);
 				s.clipped(ear.visual, |s| {
 					s.rect(tall, r, colors.fill, 0.);
-					s.rect(tall, r, colors.border, 1.);
+					if border > 0. {
+						s.rect(tall, r, colors.border, border);
+					}
 				})?;
 				if let Some(bridge) = l.seam_bridge() {
 					s.rect(bridge, 0., colors.fill, 0.);
@@ -1244,7 +1271,7 @@ mod tests {
 
 		ws.set_tab_style(TabStyle::Folder);
 		let folder_h = ws.height(400.);
-		assert_eq!(folder_h, crate::tab_sheet::TabSheetSpec::default().tab_height);
+		assert_eq!(folder_h, crate::tab_sheet::TabSheetSpec::default().tab_height + 0.5);
 		let mut router = Router::default();
 		ws.paint(
 			&mut root,
@@ -1254,14 +1281,15 @@ mod tests {
 			None,
 		)
 		.unwrap();
-		assert_eq!(ws.bar.height, folder_h);
+		assert!(ws.bar.height <= folder_h);
+		assert_eq!(ws.height(400.), ws.bar.height);
 
-		// With toolbar, resting height equals tab_h + 4 + tools_height (no wrapped-tab gap).
+		// With toolbar, resting height is a safe upper bound (tab_h + 0.5 + 4 + tools_height).
 		ws.toolbar([Tool::new(Action::new(50, "Run"), 72., 1).unwrap()]).unwrap();
 		let folder_tools_h = ws.height(400.);
 		assert_eq!(
 			folder_tools_h,
-			crate::tab_sheet::TabSheetSpec::default().tab_height + 4. + STEP + 6.
+			crate::tab_sheet::TabSheetSpec::default().tab_height + 0.5 + 4. + STEP + 6.
 		);
 		ws.paint(
 			&mut root,
@@ -1271,7 +1299,8 @@ mod tests {
 			None,
 		)
 		.unwrap();
-		assert_eq!(ws.bar.height, folder_tools_h);
+		assert!(ws.bar.height <= folder_tools_h);
+		assert_eq!(ws.height(400.), ws.bar.height);
 		// F6 lands on Tab 0 first even when toolbar is present.
 		assert_eq!(ws.step(false), Some(Slot::Tab(0)));
 	}
@@ -1343,5 +1372,122 @@ mod tests {
 			}
 			assert_eq!(ws.height(b.w), ws.bar.height);
 		}
+	}
+
+	#[test]
+	fn folder_measured_height_never_causes_too_small_on_fractional_dpi_or_origin() {
+		for tab_height in [38.0_f32, 40.5, 42.3] {
+			let spec = crate::tab_sheet::TabSheetSpec {
+				tab_height,
+				..Default::default()
+			};
+			for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+				for origin_y in [0.0_f32, 7.1, 15.0, 20.0, 20.3] {
+					for preset_scale in [false, true] {
+						let mut ws = Workspace::new(1u32, "One")
+							.with_tab_style(TabStyle::Folder)
+							.with_tab_sheet_spec(spec);
+						ws.add_tab(2, "Two", make_form(102)).unwrap();
+						if preset_scale {
+							assert!(ws.set_scale_factor(scale));
+						}
+						let mut root = make_form(100);
+						let mut router = Router::default();
+						let mut surf = ScaledTestSurface(scale);
+						let form_h = root.measure_panel(320., router.style.field, &mut surf).unwrap();
+						let total_h = form_h + ws.height(320.);
+						let b = unuit::area(0., origin_y, 320., total_h);
+						let res = ws.paint(&mut root, &mut router, b, &mut surf, None);
+						assert!(
+							res.is_ok(),
+							"tab_height={tab_height} scale={scale} origin_y={origin_y} preset={preset_scale}: {res:?}"
+						);
+					}
+				}
+			}
+		}
+	}
+
+	#[derive(Default)]
+	struct RecordingSurface {
+		rects: Vec<(Bounds, f32, u32, f32)>,
+	}
+	impl Surface for RecordingSurface {
+		type Text = crate::Plan;
+		fn scale_factor(&self) -> f32 {
+			1.0
+		}
+		fn clipped<R>(&mut self, _: Bounds, draw: impl FnOnce(&mut Self) -> R) -> Result<R, crate::Error> {
+			Ok(draw(self))
+		}
+		fn prepare(&mut self, text: &str, size: f32, _: f32, mode: crate::Mode) -> Result<Self::Text, crate::Error> {
+			crate::Plan::new(text, mode, |s| s.chars().count() as f32 * size * 0.5)
+		}
+		fn text(&mut self, _: Bounds, _: &Self::Text, _: u32, _: f32) {}
+		fn rect(&mut self, b: Bounds, radius: f32, color: u32, stroke: f32) {
+			self.rects.push((b, radius, color, stroke));
+		}
+	}
+
+	#[test]
+	fn folder_custom_spec_border_width_and_sheet_radii() {
+		let mut root = make_form(100);
+		let mut router = Router::default();
+		let b = unuit::area(0., 0., 300., 200.);
+
+		// border_width = 0.0 must emit no strokes for folder tabs or sheet.
+		let zero_spec = crate::tab_sheet::TabSheetSpec {
+			border_width: 0.0,
+			..Default::default()
+		};
+		let mut ws = Workspace::new(1u32, "A")
+			.with_tab_style(TabStyle::Folder)
+			.with_tab_sheet_spec(zero_spec);
+		ws.add_tab(2, "B", make_form(102)).unwrap();
+		let mut rec = RecordingSurface::default();
+		ws.paint(&mut root, &mut router, b, &mut rec, None).unwrap();
+		assert!(rec.rects.iter().all(|(_, _, _, stroke)| *stroke == 0.0));
+
+		// border_width = 2.0 and asymmetric sheet radii with tab 0 active.
+		let custom = crate::tab_sheet::TabSheetSpec {
+			border_width: 2.0,
+			sheet_top_radius: 10.0,
+			sheet_bottom_radius: 4.0,
+			..Default::default()
+		};
+		ws.set_tab_sheet_spec(custom);
+		let mut rec2 = RecordingSurface::default();
+		ws.paint(&mut root, &mut router, b, &mut rec2, None).unwrap();
+		let strokes: Vec<f32> = rec2.rects.iter().filter(|(_, _, _, s)| *s > 0.0).map(|(_, _, _, s)| *s).collect();
+		assert!(!strokes.is_empty());
+		assert!(strokes.iter().all(|&s| s == 2.0), "unexpected strokes: {strokes:?}");
+		let sheet_radii: Vec<f32> = rec2
+			.rects
+			.iter()
+			.filter(|(rb, _, _, s)| *s == 0.0 && rb.w == b.w)
+			.map(|(_, r, _, _)| *r)
+			.collect();
+		assert_eq!(sheet_radii, vec![0.0, 10.0, 4.0, 4.0]);
+	}
+
+	#[test]
+	fn with_tab_style_and_spec_invalidate_measured_cache() {
+		let mut ws = Workspace::new(1u32, "One");
+		for id in 2u32..=10 {
+			ws.add_tab(id, "Tab", make_form(100 + id)).unwrap();
+		}
+		let flat_h = ws.height(400.);
+		let ws = ws.with_tab_style(TabStyle::Folder);
+		assert!(ws.measured.is_none());
+		let mut ws = ws;
+		let folder_h = ws.height(400.);
+		assert!(folder_h < flat_h);
+		let custom = crate::tab_sheet::TabSheetSpec {
+			tab_height: 50.0,
+			..Default::default()
+		};
+		let mut ws = ws.with_tab_sheet_spec(custom);
+		assert!(ws.measured.is_none());
+		assert_eq!(ws.height(400.), 50.5);
 	}
 }

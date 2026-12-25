@@ -185,6 +185,10 @@ impl<K: Copy + Eq, T: Prepared> DialogHost<K, T> {
 		let mut h = root.measure_panel(width, style, s)?;
 		#[cfg(feature = "workspace")]
 		if let Some(w) = &mut self.workspace {
+			let scale = s.scale_factor();
+			if scale != 1.0 {
+				let _ = w.set_scale_factor(scale);
+			}
 			h += w.height(width)
 		}
 		for d in &mut self.stack {

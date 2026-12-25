@@ -390,6 +390,7 @@ impl<K: Copy + Eq> Pointer<K> {
 struct Presentation {
 	output: Option<Output>,
 	shown: bool,
+	committed: bool,
 	focused_since_show: bool,
 	last_logical_size: Option<LogicalSize<f64>>,
 	pending_position: Option<(i32, i32)>,
@@ -401,6 +402,7 @@ impl Presentation {
 		Self {
 			output: None,
 			shown,
+			committed: shown,
 			focused_since_show: false,
 			last_logical_size: None,
 			pending_position: None,
@@ -408,23 +410,29 @@ impl Presentation {
 			visibility_changed,
 		}
 	}
-	fn set_shown(&mut self, shown: bool) {
-		let prev = self.shown;
+	fn commit_shown(&mut self, shown: bool, flag: Option<&AtomicBool>) {
 		self.shown = shown;
-		notify_visibility_transition(&mut self.visibility_changed, prev, shown);
+		if let Some(flag) = flag {
+			flag.store(shown, Ordering::Release);
+		}
+		let prev = self.committed;
+		if prev != shown {
+			self.committed = shown;
+			notify_visibility_transition(&mut self.visibility_changed, prev, shown);
+		}
 	}
 	fn reset_transient(&mut self) {
 		self.focused_since_show = false;
 		self.pending_position = None;
 	}
-	fn retire_reset(&mut self, shown: bool) {
-		self.set_shown(shown);
+	fn retire_reset(&mut self, next_initial_shown: bool, flag: Option<&AtomicBool>) {
+		self.commit_shown(false, flag);
+		self.shown = next_initial_shown;
 		self.reset_transient();
 		self.last_logical_size = None;
 	}
-	fn transfer_from(&mut self, src: &mut Self, reset_src_shown: Option<bool>) {
-		let prev = self.shown;
-		self.shown = src.shown;
+	fn transfer_from(&mut self, src: &mut Self, reset_src_shown: Option<bool>, dst_flag: Option<&AtomicBool>) {
+		let next = src.shown;
 		self.focused_since_show = src.focused_since_show;
 		self.last_logical_size = src.last_logical_size;
 		self.pending_position = src.pending_position;
@@ -433,7 +441,7 @@ impl Presentation {
 			src.shown = shown;
 			src.last_logical_size = None;
 		}
-		notify_visibility_transition(&mut self.visibility_changed, prev, self.shown);
+		self.commit_shown(next, dst_flag);
 	}
 }
 pub struct WindowSpec<S, K> {
@@ -494,8 +502,12 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 	pub fn passive(mut self) -> Self {
 		self.passive = true;
 		self.present.shown = false;
+		self.present.committed = false;
 		self.options.attributes = self.options.attributes.with_active(false).with_visible(false);
 		self
+	}
+	pub(super) fn is_displayed(&self) -> bool {
+		self.visible && self.present.shown && !self.present.occluded && self.present.output.is_some()
 	}
 	fn index(&self) -> usize {
 		*self.path.last().unwrap()
@@ -506,12 +518,13 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 			generation: self.generation,
 		}
 	}
+	#[cfg(test)]
 	fn set_window_shown(&mut self, shown: bool) {
-		self.present.set_shown(shown);
+		self.present.commit_shown(shown, None);
 	}
-	fn retire(&mut self) -> Result<()> {
+	fn retire(&mut self, flag: Option<&AtomicBool>) -> Result<()> {
 		self.hide();
-		self.present.retire_reset(self.options.attributes.visible && !self.passive);
+		self.present.retire_reset(self.options.attributes.visible && !self.passive, flag);
 		self.notified = false;
 		self.generation = self.generation.checked_add(1).ok_or("window generation exhausted")?;
 		Ok(())
@@ -805,7 +818,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 	}
 	// Move only the presentation surface. Routing identity, pending replies,
 	// draft fields, undo buffers and the page stack stay on the logical window.
-	fn transfer_screen(&mut self, i: usize, join: bool) -> bool {
+	fn transfer_screen(&mut self, i: usize, join: bool, primary_flag: Option<&AtomicBool>) -> bool {
 		if i == 0 || i >= self.windows.len() || self.windows.iter().enumerate().any(|(j, w)| j != i && w.joined) {
 			return false;
 		}
@@ -821,11 +834,11 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 			}
 			let out = main.rebind(None);
 			child.rebind(out);
-			child.present.transfer_from(&mut main.present, None);
+			child.present.transfer_from(&mut main.present, None, primary_flag);
 		} else {
 			let out = child.rebind(None);
 			main.rebind(out);
-			main.present.transfer_from(&mut child.present, Some(!child.passive));
+			main.present.transfer_from(&mut child.present, Some(!child.passive), primary_flag);
 		}
 		child.joined = join;
 		true
@@ -1262,6 +1275,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			visibility: self.wake.visibility.clone(),
 			visible_flag,
 			shown: w.present.shown,
+			committed_shown: w.present.committed,
 			focused_since_show: w.present.focused_since_show,
 			wayland: self.wayland,
 			resumed: self.resumed,
@@ -1319,7 +1333,6 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 		let occluded = driver.occluded;
 		let frames = driver.finished.frames;
 		drop(driver);
-		w.present.set_shown(shown);
 		w.present.focused_since_show = focused_since_show;
 		w.present.last_logical_size = last_logical_size;
 		w.present.pending_position = pending_position;
@@ -1327,12 +1340,11 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 		w.present.occluded = occluded;
 		w.frames = frames;
 		w.present.output = output;
+		let primary_flag = (i == primary_idx).then_some(self.wake.visible.as_ref());
+		w.present.commit_shown(shown, primary_flag);
 		let just_hidden = was_shown && !w.present.shown;
 		if just_hidden {
 			page.panes.suspend(w.present.output.as_ref().map(|o| o.window.as_ref()));
-		}
-		if i == primary_idx {
-			self.wake.visible.store(w.present.shown, Ordering::Release);
 		}
 		if let Some(o) = &w.present.output {
 			page.panes.sync(&o.window);
@@ -1425,7 +1437,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			}
 			Effect::Join | Effect::Detach => {
 				let join = matches!(effect, Effect::Join);
-				if self.desktop.transfer_screen(i, join) && !join && self.resumed {
+				if self.desktop.transfer_screen(i, join, Some(&self.wake.visible)) && !join && self.resumed {
 					self.drive(events, i, None)?
 				}
 				self.sync_primary_visibility();
@@ -1449,6 +1461,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				} else {
 					raw_index
 				};
+				let primary_idx = self.primary_index();
 				let is_suspended_main = index == 0 && self.desktop.windows.iter().any(|c| c.joined);
 				let child = &mut self.desktop.windows[index];
 				if child.satellite.is_some() {
@@ -1460,16 +1473,12 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 					child.visible = true;
 					let prev_shown = child.present.shown;
 					let target_shown = !child.passive;
-					if self.resumed {
-						child.present.shown = target_shown;
-						if let Err(err) = self.drive(events, index, None) {
-							self.desktop.windows[index].present.shown = prev_shown;
-							return Err(err);
-						}
-						let now = self.desktop.windows[index].present.shown;
-						notify_visibility_transition(&mut self.desktop.windows[index].present.visibility_changed, prev_shown, now);
-					} else {
-						child.set_window_shown(target_shown);
+					child.present.shown = target_shown;
+					if self.resumed
+						&& let Err(err) = self.drive(events, index, None)
+					{
+						self.desktop.windows[index].present.shown = prev_shown;
+						return Err(err);
 					}
 				} else if should_reopen_window_on_effect_open(
 					child.visible,
@@ -1483,11 +1492,10 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 						self.desktop.windows[index].present.shown = prev_shown;
 						return Err(err);
 					}
-					let now = self.desktop.windows[index].present.shown;
-					notify_visibility_transition(&mut self.desktop.windows[index].present.visibility_changed, prev_shown, now);
 				} else if !child.passive && child.present.output.is_some() {
 					if !child.present.shown {
-						child.set_window_shown(true);
+						let primary_flag = (index == primary_idx).then_some(self.wake.visible.as_ref());
+						child.present.commit_shown(true, primary_flag);
 						let o = child.present.output.as_ref().unwrap();
 						o.window.set_minimized(false);
 						o.window.set_visible(true);
@@ -1507,23 +1515,26 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				} else {
 					i
 				};
-				if self.desktop.windows[idx].joined && !self.desktop.transfer_screen(idx, false) {
+				if self.desktop.windows[idx].joined && !self.desktop.transfer_screen(idx, false, Some(&self.wake.visible)) {
 					return Ok(());
 				}
-				let w = &mut self.desktop.windows[i];
-				let target = if let Effect::Dismiss(k) = effect {
+				let primary_idx = self.primary_index();
+				let target_idx = if let Effect::Dismiss(k) = effect {
 					self.desktop.windows[1..]
-						.iter_mut()
-						.find(|o| o.id == k)
+						.iter()
+						.position(|o| o.id == k)
+						.map(|p| p + 1)
 						.ok_or_else(|| format!("unknown child {k:?}"))?
 				} else {
-					w
+					i
 				};
+				let primary_flag = (target_idx == primary_idx).then_some(self.wake.visible.as_ref());
+				let target = &mut self.desktop.windows[target_idx];
 				if target.satellite.is_some() {
 					target.forget(&mut self.desktop.model);
 					self.reconcile(events)?
 				} else if target.visible {
-					target.retire()?;
+					target.retire(primary_flag)?;
 				}
 				for other in &mut self.desktop.windows {
 					if other.visible {
@@ -1537,7 +1548,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 		Ok(())
 	}
 	fn fail(&mut self, e: &ActiveEventLoop, err: Box<dyn std::error::Error>) {
-		self.error = Some(err);
+		self.error = Some(unwrap_window_created_error(err));
 		e.exit()
 	}
 }
@@ -1599,7 +1610,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				match action {
 					VisibilityAction::ShowExisting { position } => {
 						let w = &mut self.desktop.windows[target];
-						w.set_window_shown(true);
+						w.present.commit_shown(true, Some(&self.wake.visible));
 						let out = w.present.output.as_ref().unwrap();
 						if let Some((x, y)) = position {
 							out.window.set_outer_position(PhysicalPosition::new(x, y));
@@ -1619,23 +1630,19 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 						let w = &mut self.desktop.windows[target];
 						let prev_shown = w.present.shown;
 						w.present.pending_position = position;
-						if w.visible {
-							w.present.shown = true;
-							if let Err(err) = self.drive(e, target, None) {
-								self.desktop.windows[target].present.shown = prev_shown;
-								self.fail(e, err);
-								return;
-							}
-							let now = self.desktop.windows[target].present.shown;
-							notify_visibility_transition(&mut self.desktop.windows[target].present.visibility_changed, prev_shown, now);
-						} else {
-							w.set_window_shown(true);
+						w.present.shown = true;
+						if w.visible
+							&& let Err(err) = self.drive(e, target, None)
+						{
+							self.desktop.windows[target].present.shown = prev_shown;
+							self.fail(e, err);
+							return;
 						}
 					}
 					_ => {
 						let w = &mut self.desktop.windows[target];
 						w.present.pending_position = position;
-						w.set_window_shown(true);
+						w.present.shown = true;
 					}
 				}
 				self.sync_primary_visibility();
@@ -1645,7 +1652,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				let idx = self.desktop.windows[target].index();
 				let (model, windows) = (&mut self.desktop.model, &mut self.desktop.windows);
 				let w = &mut windows[target];
-				w.set_window_shown(false);
+				w.present.commit_shown(false, Some(&self.wake.visible));
 				w.present.reset_transient();
 				w.scrubbing = None;
 				w.pointer.at = None;
@@ -1711,6 +1718,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			self.desktop.windows[i].remember(&mut self.desktop.model);
 		}
 		if matches!(event, WindowEvent::Destroyed) {
+			let primary_flag = (i == self.primary_index()).then_some(self.wake.visible.as_ref());
 			let w = &mut self.desktop.windows[i];
 			if w.satellite.is_some() {
 				w.forget(&mut self.desktop.model);
@@ -1719,7 +1727,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				}
 				return;
 			}
-			if let Err(err) = w.retire() {
+			if let Err(err) = w.retire(primary_flag) {
 				self.fail(e, err);
 				return;
 			}
@@ -1798,7 +1806,7 @@ mod tests {
 		d.windows[1].hide();
 		d.windows[1].visible = true;
 		assert_eq!(d.target(addr), Some(1));
-		d.windows[1].retire().unwrap();
+		d.windows[1].retire(None).unwrap();
 		d.windows[1].visible = true;
 		assert_eq!(d.target(addr), None);
 		assert_eq!(d.target(d.windows[1].address()), Some(1));
@@ -1863,7 +1871,7 @@ mod tests {
 		w.present.shown = false;
 		w.present.pending_position = Some((10, 20));
 		w.present.last_logical_size = Some(LogicalSize::new(640., 480.));
-		w.retire().unwrap();
+		w.retire(None).unwrap();
 		assert!(w.present.shown);
 		assert_eq!(w.present.pending_position, None);
 		assert_eq!(w.present.last_logical_size, None);
@@ -1923,10 +1931,10 @@ mod tests {
 		d.windows[0].visible = true;
 		d.windows[1].visible = true;
 		// Both lack Output -> Join must be rejected uniformly across backends.
-		assert!(!d.transfer_screen(1, true));
+		assert!(!d.transfer_screen(1, true, None));
 		// Even with flags toggled, missing Output blocks Join.
 		d.windows[0].present.shown = false;
-		assert!(!d.transfer_screen(1, true));
+		assert!(!d.transfer_screen(1, true, None));
 	}
 
 	#[test]
@@ -1943,7 +1951,7 @@ mod tests {
 		assert_eq!(d.target(addr), Some(1));
 		// Retire increments generation and resets last_logical_size.
 		d.windows[1].present.last_logical_size = Some(LogicalSize::new(500., 400.));
-		d.windows[1].retire().unwrap();
+		d.windows[1].retire(None).unwrap();
 		assert_eq!(d.windows[1].present.last_logical_size, None);
 		d.windows[1].visible = true;
 		assert_eq!(d.target(addr), None);
@@ -1967,5 +1975,91 @@ mod tests {
 		w.set_window_shown(false);
 		w.set_window_shown(false);
 		assert_eq!(*log.borrow(), vec![true, false]);
+	}
+
+	#[test]
+	fn desktop_visibility_commit_retire_passive_and_reentrant_flag() {
+		use std::cell::RefCell;
+		use std::rc::Rc;
+
+		// 1. Passive child: Open -> retire -> Open produces [true, false, true] (no duplicate true).
+		let passive_log = Rc::new(RefCell::new(Vec::new()));
+		let cb = passive_log.clone();
+		let opts = Options::new("Passive", 240).on_visibility_changed(move |v| cb.borrow_mut().push(v));
+		let mut passive_w: WindowSpec<u32, u32> = WindowSpec::new(2, opts, page(20)).passive();
+		assert!(!passive_w.present.shown);
+		assert!(!passive_w.present.committed);
+		passive_w.present.commit_shown(true, None);
+		passive_w.present.commit_shown(true, None);
+		passive_w.retire(None).unwrap();
+		assert!(!passive_w.present.shown);
+		assert!(!passive_w.present.committed);
+		passive_w.present.commit_shown(true, None);
+		assert_eq!(*passive_log.borrow(), vec![true, false, true]);
+
+		// 2. Default visible child: retire fires [false] without spurious true; hidden retire stays quiet.
+		let vis_log = Rc::new(RefCell::new(Vec::new()));
+		let cb2 = vis_log.clone();
+		let opts2 = Options::new("Child", 240).on_visibility_changed(move |v| cb2.borrow_mut().push(v));
+		let mut child_w: WindowSpec<u32, u32> = WindowSpec::new(3, opts2, page(30));
+		child_w.retire(None).unwrap();
+		assert_eq!(*vis_log.borrow(), vec![false]);
+		assert!(child_w.present.shown);
+		assert!(!child_w.present.committed);
+		child_w.present.commit_shown(true, None);
+		assert_eq!(*vis_log.borrow(), vec![false, true]);
+		child_w.present.commit_shown(false, None);
+		child_w.retire(None).unwrap();
+		assert_eq!(*vis_log.borrow(), vec![false, true, false]);
+		assert!(!child_w.present.committed);
+
+		// 3. Reentrant AtomicBool matches new state inside hook.
+		let flag = Arc::new(AtomicBool::new(false));
+		let flag_cb = flag.clone();
+		let observed = Rc::new(RefCell::new(Vec::new()));
+		let obs_cb = observed.clone();
+		let mut opts3 = Options::new("Main", 240).on_visibility_changed(move |v| {
+			obs_cb.borrow_mut().push((v, flag_cb.load(Ordering::Acquire)));
+		});
+		opts3.attributes = opts3.attributes.with_visible(false);
+		let mut main_w: WindowSpec<u32, u32> = WindowSpec::new(1, opts3, page(10));
+		main_w.present.commit_shown(true, Some(&flag));
+		main_w.present.commit_shown(false, Some(&flag));
+		assert_eq!(*observed.borrow(), vec![(true, true), (false, false)]);
+
+		// 4. Hidden joined child Detach transfers false to main and keeps child.committed == false.
+		let child_log = Rc::new(RefCell::new(Vec::new()));
+		let cb4 = child_log.clone();
+		let opts4 = Options::new("JoinedChild", 240).on_visibility_changed(move |v| cb4.borrow_mut().push(v));
+		let mut joined_child: WindowSpec<u32, u32> = WindowSpec::new(4, opts4, page(40));
+		joined_child.present.commit_shown(false, None);
+		assert_eq!(*child_log.borrow(), vec![false]);
+		let main_log = Rc::new(RefCell::new(Vec::new()));
+		let cb5 = main_log.clone();
+		let opts5 = Options::new("HostMain", 240).on_visibility_changed(move |v| cb5.borrow_mut().push(v));
+		let mut host_main: WindowSpec<u32, u32> = WindowSpec::new(5, opts5, page(50));
+		host_main.present.transfer_from(&mut joined_child.present, Some(true), Some(&flag));
+		assert_eq!(*main_log.borrow(), vec![false]);
+		assert!(!flag.load(Ordering::Acquire));
+		assert!(joined_child.present.shown);
+		assert!(!joined_child.present.committed);
+		joined_child.present.commit_shown(true, None);
+		assert_eq!(*child_log.borrow(), vec![false, true]);
+
+		// 5. is_displayed() requires both logical visible and present.shown (plus output).
+		assert!(!child_w.is_displayed());
+
+		// 6. WindowCreatedError unwrap preserves concrete error type.
+		#[derive(Debug)]
+		struct CustomHookErr(u32);
+		impl std::fmt::Display for CustomHookErr {
+			fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				write!(f, "hook err {}", self.0)
+			}
+		}
+		impl std::error::Error for CustomHookErr {}
+		let wrapped: Box<dyn std::error::Error> = Box::new(WindowCreatedError(Box::new(CustomHookErr(7))));
+		let unwrapped = unwrap_window_created_error(wrapped);
+		assert_eq!(unwrapped.downcast_ref::<CustomHookErr>().map(|e| e.0), Some(7));
 	}
 }

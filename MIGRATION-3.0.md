@@ -8,7 +8,7 @@
 |---|---|---|
 | `unuit` | `2.0.0` | 無変更 |
 | `unuit-line` | `2.0.0` | 無変更 |
-| `unuit-canvas` | `2.3.0` | 無変更（`unuit-ui 3.0` / `unuit-shell 3.0` は `>= 2.3.0` を要求） |
+| `unuit-canvas` | `2.3.0` | 無変更（`unuit-ui 3.0` の `canvas` feature 有効時・`unuit-shell 3.0` は `^2.3.0`［`>=2.3.0, <3.0.0`］を要求） |
 | `unuit-text` | `2.0.0` | 無変更 |
 | `unuit-flow` | `2.0.0` | 無変更 |
 | `unuit-workbench` | `2.0.0` | 無変更 |
@@ -54,7 +54,7 @@ match event {
 
 ### (3) `ClipboardError` による `arboard::Error` 露出の解消（`unuit-ui` / `unuit-shell`）
 
-`SystemClipboard::Failure` と `Event::Rejected(Failure<ClipboardError>)` のエラー型を、不透明な `ClipboardError`（`Debug` / `Display` / `std::error::Error` 実装）へ置換しました。`unuit-shell` から `arboard` 直接依存も削除しています。
+`SystemClipboard::Failure` と `Event::Rejected(Failure<ClipboardError>)` のエラー型を、不透明な `ClipboardError`（`Debug` / `Display` / `std::error::Error` 実装、`source()` は `None` で実行時の `arboard::Error` 露出も防止）へ置換しました。`unuit-shell` から `arboard` 直接依存も削除しています。
 
 ```rust
 // Before (2.x)

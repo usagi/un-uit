@@ -203,13 +203,10 @@ fn rasterize_polyline(points: &[PolyPoint], seg_count: usize, cutoff: f32, scale
 			let ty = vy / len;
 			let nx = -ty;
 			let ny = tx;
-			// Anchor the signed line offset on whichever endpoint is closer to the origin
-			// so huge symmetric segments like (-1e20, -1e20) -> (1e20, 1e20) avoid cancellation.
-			let c_line = if ax.abs() + ay.abs() <= bx.abs() + by.abs() {
-				ax * nx + ay * ny
-			} else {
-				bx * nx + by * ny
-			};
+			// Finite f32 coordinates have 24-bit significands, so ay*bx and ax*by are
+			// exact in 53-bit f64, eliminating catastrophic cancellation for huge symmetric
+			// segments such as (-1e35, -9e20) -> (1e35, 9e20).
+			let c_line = (ay * bx - ax * by) / len;
 			(tx, ty, nx, ny, c_line)
 		} else {
 			(0.0, 0.0, 0.0, 0.0, 0.0)
@@ -1163,6 +1160,45 @@ mod tests {
 		fonts.shrink_scratch();
 		assert_eq!(fonts.poly_scratch.cells.capacity(), 0);
 		assert_eq!(fonts.runs.len(), runs_before);
+	}
+
+	#[test]
+	fn polyline_huge_symmetric_coords_do_not_cancel() {
+		let a = PolyPoint {
+			x: -1e35,
+			y: -9e20,
+			color: 0x40c0ff,
+			alpha: 1.0,
+		};
+		let b = PolyPoint {
+			x: 1e35,
+			y: 9e20,
+			color: 0x40c0ff,
+			alpha: 1.0,
+		};
+		let mut fonts = Fonts::empty_for_test();
+		let bg = 0x101418;
+		let mut fwd_alpha = vec![bg; 4 * 4];
+		Canvas::new(&mut fwd_alpha, 4, 1., &mut fonts)
+			.unwrap()
+			.polyline_alpha(&[a, b], 2., false);
+		let mut rev_alpha = vec![bg; 4 * 4];
+		Canvas::new(&mut rev_alpha, 4, 1., &mut fonts)
+			.unwrap()
+			.polyline_alpha(&[b, a], 2., false);
+		assert_ne!(fwd_alpha[0], bg, "alpha pixel (0,0) must not cancel out");
+		assert_eq!(fwd_alpha, rev_alpha);
+
+		let mut fwd_add = vec![bg; 4 * 4];
+		Canvas::new(&mut fwd_add, 4, 1., &mut fonts)
+			.unwrap()
+			.polyline_additive(&[a, b], 2., 1.0, false);
+		let mut rev_add = vec![bg; 4 * 4];
+		Canvas::new(&mut rev_add, 4, 1., &mut fonts)
+			.unwrap()
+			.polyline_additive(&[b, a], 2., 1.0, false);
+		assert_ne!(fwd_add[0], bg, "additive pixel (0,0) must not cancel out");
+		assert_eq!(fwd_add, rev_add);
 	}
 
 	#[test]

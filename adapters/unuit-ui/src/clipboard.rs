@@ -67,9 +67,20 @@ impl std::fmt::Display for ClipboardError {
 
 #[cfg(feature = "clipboard")]
 impl std::error::Error for ClipboardError {
+	// Return None so callers cannot downcast to arboard::Error at runtime and
+	// error chains do not repeat the same Display message.
 	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-		Some(&self.0)
+		None
 	}
+}
+
+#[cfg(all(test, feature = "clipboard"))]
+#[test]
+fn clipboard_error_hides_backend_source() {
+	use std::error::Error;
+	let err = ClipboardError(arboard::Error::ContentNotAvailable);
+	assert!(err.source().is_none());
+	assert!(!err.to_string().is_empty());
 }
 
 /// Lazy Unicode text clipboard for Windows and X11. Keep one per application

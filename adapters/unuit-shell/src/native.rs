@@ -45,6 +45,25 @@ type PlacementHook = Box<dyn FnMut(WindowPlacement)>;
 type WindowCreatedHook = Box<dyn Fn(&Window) -> Result<()>>;
 type VisibilityHook = Box<dyn FnMut(bool)>;
 
+#[derive(Debug)]
+pub(crate) struct WindowCreatedError(pub(crate) Box<dyn std::error::Error>);
+impl std::fmt::Display for WindowCreatedError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		std::fmt::Display::fmt(&self.0, f)
+	}
+}
+impl std::error::Error for WindowCreatedError {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		self.0.source()
+	}
+}
+pub(crate) fn unwrap_window_created_error(err: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+	match err.downcast::<WindowCreatedError>() {
+		Ok(wrapped) => wrapped.0,
+		Err(other) => other,
+	}
+}
+
 fn notify_visibility_transition(slot: &mut Option<VisibilityHook>, prev: bool, next: bool) {
 	if prev == next {
 		return;
@@ -431,6 +450,7 @@ pub fn run_dialogs<K: Copy + Eq, R>(
 		visibility,
 		visible_flag,
 		shown,
+		committed_shown: shown,
 		focused_since_show: false,
 		wayland: false,
 		resumed: false,
@@ -454,7 +474,7 @@ pub fn run_dialogs<K: Copy + Eq, R>(
 	while app.router.close(app.form).is_some() {}
 	result?;
 	if let Some(error) = app.error {
-		return Err(error);
+		return Err(unwrap_window_created_error(error));
 	}
 	Ok(app.finished)
 }
@@ -479,6 +499,7 @@ struct App<'a, K, R, F> {
 	visibility: Arc<Mutex<Option<VisibilityCmd>>>,
 	visible_flag: Arc<AtomicBool>,
 	shown: bool,
+	committed_shown: bool,
 	focused_since_show: bool,
 	wayland: bool,
 	resumed: bool,
@@ -513,10 +534,13 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		0.
 	}
 	fn set_shown(&mut self, shown: bool) {
-		let prev = self.shown;
 		self.shown = shown;
 		self.visible_flag.store(shown, Ordering::Release);
-		notify_visibility_transition(&mut self.visibility_changed, prev, shown);
+		let prev = self.committed_shown;
+		if prev != shown {
+			self.committed_shown = shown;
+			notify_visibility_transition(&mut self.visibility_changed, prev, shown);
+		}
 	}
 	fn open(&mut self, events: &ActiveEventLoop) -> Result<()> {
 		let width = self.options.width as f32;
@@ -538,7 +562,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		}
 		let window = Rc::new(events.create_window(attr)?);
 		if let Some(hook) = &self.options.window_created {
-			hook(&window)?;
+			hook(&window).map_err(|e| Box::new(WindowCreatedError(e)) as Box<dyn std::error::Error>)?;
 		}
 		let context = Context::new(window.clone())?;
 		let surface = softbuffer::Surface::new(&context, window.clone())?;
@@ -683,6 +707,10 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 			let composed = self.mount.is_some();
 			#[cfg(not(feature = "desktop"))]
 			let composed = false;
+			#[cfg(feature = "desktop")]
+			if let Some(w) = self.router.workspace_mut() {
+				let _ = w.set_scale_factor(z as f32);
+			}
 			let required = self
 				.router
 				.measure_height(
@@ -819,12 +847,13 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 	fn resumed(&mut self, events: &ActiveEventLoop) {
 		self.resumed = true;
 		self.wayland = is_wayland_display(events);
-		if self.output.is_none()
-			&& (!self.wayland || self.shown)
-			&& let Err(e) = self.open(events)
-		{
-			self.error = Some(e);
-			events.exit();
+		if self.output.is_none() && (!self.wayland || self.shown) {
+			if let Err(e) = self.open(events) {
+				self.error = Some(e);
+				events.exit();
+				return;
+			}
+			self.set_shown(self.shown);
 		}
 	}
 	fn suspended(&mut self, _: &ActiveEventLoop) {
@@ -865,17 +894,16 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 						self.pending_position = position;
 						if let Err(e) = self.open(events) {
 							self.shown = prev_shown;
-							self.error = Some(e);
+							self.error = Some(unwrap_window_created_error(e));
 							events.exit();
 							return;
 						}
-						self.visible_flag.store(true, Ordering::Release);
-						notify_visibility_transition(&mut self.visibility_changed, prev_shown, true);
+						self.set_shown(true);
 						true
 					}
 					_ => {
 						self.pending_position = position;
-						self.set_shown(true);
+						self.shown = true;
 						false
 					}
 				}

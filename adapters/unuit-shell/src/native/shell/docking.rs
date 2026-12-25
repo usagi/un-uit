@@ -222,7 +222,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 		if detach {
 			child.visible = true
 		} else {
-			child.retire()?
+			child.retire(None)?
 		}
 		Ok(())
 	}
@@ -258,12 +258,16 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				}
 				self.desktop.transfer(i, true)?;
 				if let Err(err) = self.drive(e, i, None) {
+					let is_hook_err = err.downcast_ref::<WindowCreatedError>().is_some();
 					let child = &mut self.desktop.windows[i];
 					if child.present.output.is_some() {
 						return Err(err);
 					}
 					child.forget(&mut self.desktop.model);
 					self.desktop.transfer(i, false)?;
+					if is_hook_err {
+						return Err(err);
+					}
 					eprintln!("satellite unavailable, panel rejoined: {err}");
 				}
 			}
