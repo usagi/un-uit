@@ -132,9 +132,7 @@ impl<K: Copy + Eq, T: Prepared> Router<K, T> {
 		}
 	}
 	#[cfg(feature = "forms")]
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn cursor_at(&mut self, at: Option<(f32, f32)>) {
+	pub(crate) fn cursor_at(&mut self, at: Option<(f32, f32)>) {
 		self.cursor = at
 	}
 	pub fn cancel(&mut self) {

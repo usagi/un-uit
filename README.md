@@ -8,7 +8,7 @@
 unuit = { path = "../un-uit", features = ["layout", "input"] }
 ```
 
-## 用途に合わせて選ぶ（UNUIT 2.3 クレート・feature 一覧）
+## 用途に合わせて選ぶ（UNUIT 3.0 クレート・feature 一覧）
 
 | やりたいこと | クレート | 主な feature | 主な入口 |
 |---|---|---|---|
@@ -32,7 +32,7 @@ unuit = { path = "../un-uit", features = ["layout", "input"] }
 
 Wayland では `xdg_toplevel` の `set_visible(false)` が無効なため、常駐小窓の `hide()` はネイティブサーフェスを破棄してイベントループを維持し、`show()` / `show_at()` で再生成します（`on_window_created` / `try_on_window_created` は再生成ごとに呼ばれ、`show_at()` の座標配置はコンポジター管理です）。
 
-1.x（`unuit-field` / `unuit-desktop`）からの移行手順と Before / After 例は [MIGRATION-2.0.md](MIGRATION-2.0.md) を参照してください。
+1.x（`unuit-field` / `unuit-desktop`）からの移行は [MIGRATION-2.0.md](MIGRATION-2.0.md)、2.x からの移行・3.0 互換表は [MIGRATION-3.0.md](MIGRATION-3.0.md) を参照してください。
 
 ## 動かしてみる
 

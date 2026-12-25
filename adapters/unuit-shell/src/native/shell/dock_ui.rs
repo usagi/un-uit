@@ -521,11 +521,11 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 	}
 	fn eligible(w: &WindowSpec<S, K>) -> bool {
 		w.visible
-			&& !w.occluded
+			&& !w.present.occluded
 			&& !w.passive
 			&& w.index() == 0
 			&& w.pages[0].composition.is_some()
-			&& w.output.as_ref().is_some_and(|o| o.window.is_minimized() != Some(true))
+			&& w.present.output.as_ref().is_some_and(|o| o.window.is_minimized() != Some(true))
 	}
 	#[cfg(test)]
 	pub(super) fn seed_dock_capture(&mut self, i: usize, at: (f32, f32)) {
@@ -612,7 +612,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 		}
 		let phase = match event {
 			WindowEvent::CursorMoved { position, .. } => {
-				let scale = self.windows[i].output.as_ref()?.window.scale_factor();
+				let scale = self.windows[i].present.output.as_ref()?.window.scale_factor();
 				let at = position.to_logical::<f32>(scale);
 				host.last = Some((i, (at.x, at.y)));
 				if !captured {
@@ -657,7 +657,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 		let w = &self.windows[i];
 		if phase == Phase::Press {
 			if !Self::eligible(w)
-				|| !w.output.as_ref()?.window.has_focus()
+				|| !w.present.output.as_ref()?.window.has_focus()
 				|| self.windows.iter().any(|w| {
 					let p = &w.pages[w.index()];
 					({
@@ -702,7 +702,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 		let mut desktop = None;
 		if phase != Phase::Cancel
 			&& let Some((j, at)) = host.last
-			&& let Some(out) = &self.windows[j].output
+			&& let Some(out) = &self.windows[j].present.output
 		{
 			let reference = &out.window;
 			let z = reference.scale_factor();
@@ -714,7 +714,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 				let x = o.x as f64 + at.0 as f64 * z;
 				let y = o.y as f64 + at.1 as f64 * z;
 				if self.windows.iter().filter(|w| w.visible).all(|w| {
-					let Some(w) = w.output.as_ref().map(|o| &o.window) else {
+					let Some(w) = w.present.output.as_ref().map(|o| &o.window) else {
 						return false;
 					};
 					if w.is_minimized() == Some(true) {
@@ -731,7 +731,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 				if !Self::eligible(other) {
 					continue;
 				}
-				let window = &other.output.as_ref()?.window;
+				let window = &other.present.output.as_ref()?.window;
 				let point = if n == j {
 					at
 				} else {

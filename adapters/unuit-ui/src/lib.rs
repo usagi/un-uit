@@ -34,7 +34,6 @@
 //! Refilter on `Reply::Changed` only. Submit belongs to the field, never to
 //! the active result. Only `Reply::Forward` goes to application shortcuts.
 #![forbid(unsafe_code)]
-#![allow(deprecated)]
 use std::{collections::VecDeque, ops::Range};
 pub use unuit_line::{Display, Editor, Error, Key, Mode, Motion, Plan, Reply, Selection};
 mod clipboard;

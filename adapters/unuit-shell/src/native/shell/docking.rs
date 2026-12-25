@@ -33,7 +33,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 		self
 	}
 	pub(super) fn remember(&mut self, model: &mut S) {
-		let (Some(s), Some(out)) = (&mut self.satellite, &self.output) else {
+		let (Some(s), Some(out)) = (&mut self.satellite, &self.present.output) else {
 			return;
 		};
 		let Some(mut g) = (s.read)(model) else { return };
@@ -108,7 +108,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 			return false;
 		}
 		let inner = LogicalSize::new(size[0], size[1]);
-		if let Some(out) = &self.output {
+		if let Some(out) = &self.present.output {
 			// Both workspaces keep this window open. Keep its lifetime and input router.
 			if let Some(position) = attr.position {
 				out.window.set_outer_position(position);
@@ -155,7 +155,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 				&[id],
 				dst.options.style,
 				&mut page.form,
-				src.output.as_ref().map(|o| o.window.as_ref()),
+				src.present.output.as_ref().map(|o| o.window.as_ref()),
 			);
 			src.invalidate();
 			dst.invalidate();
@@ -205,9 +205,9 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 		let ids = &child.satellite.as_ref().unwrap().ids;
 		if !ids.is_empty() {
 			let (from, to, style, source) = if detach {
-				(&mut main.pages[0], &mut child.pages[0], child.options.style, &main.output)
+				(&mut main.pages[0], &mut child.pages[0], child.options.style, &main.present.output)
 			} else {
-				(&mut child.pages[0], &mut main.pages[0], main.options.style, &child.output)
+				(&mut child.pages[0], &mut main.pages[0], main.options.style, &child.present.output)
 			};
 			from.panes.transfer(
 				&mut to.panes,
@@ -240,7 +240,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			let Some(s) = &w.satellite else { continue };
 			let geometry = (s.read)(&self.desktop.model);
 			if w.visible
-				&& (w.output.is_none() || geometry != s.applied)
+				&& (w.present.output.is_none() || geometry != s.applied)
 				&& let Some(g) = geometry
 				&& !w.place(e, g)
 			{
@@ -259,7 +259,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				self.desktop.transfer(i, true)?;
 				if let Err(err) = self.drive(e, i, None) {
 					let child = &mut self.desktop.windows[i];
-					if child.output.is_some() {
+					if child.present.output.is_some() {
 						return Err(err);
 					}
 					child.forget(&mut self.desktop.model);

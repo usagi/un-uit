@@ -1,6 +1,6 @@
 [package]
 name = "unuit-shell"
-version = "2.3.0"
+version = "3.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/usagi/un-uit"
@@ -89,11 +89,10 @@ required-features = ["desktop"]
 [dependencies]
 unuit = { version = "2.0.0", path = "../..", default-features = false, features = ["layout"] }
 unuit-canvas = { version = "2.3.0", path = "../unuit-canvas", default-features = false }
-unuit-ui = { version = "2.3.0", path = "../unuit-ui", default-features = false, features = ["forms", "canvas", "routing", "clipboard"] }
+unuit-ui = { version = "3.0.0", path = "../unuit-ui", default-features = false, features = ["forms", "canvas", "routing", "clipboard"] }
 unuit-workbench = { version = "2.0.0", path = "../unuit-workbench", optional = true, default-features = false }
 winit = { version = "0.30.13", default-features = false, features = ["x11", "rwh_06", "wayland", "wayland-dlopen"] }
 softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
-arboard = { version = "3.7", default-features = false }
 
 [dev-dependencies]
 unuit-workbench = { version = "2.0.0", path = "../unuit-workbench", default-features = false, features = ["canvas", "system-fonts", "data"] }

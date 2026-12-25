@@ -35,6 +35,7 @@ pub enum Effect<K> {
 	Close,
 	Quit,
 }
+#[non_exhaustive]
 pub enum Signal<K, M> {
 	/// Once per window lifetime, before the first paint. Capture ReplyTo for workers.
 	Opened,
@@ -386,6 +387,55 @@ impl<K: Copy + Eq> Pointer<K> {
 		}
 	}
 }
+struct Presentation {
+	output: Option<Output>,
+	shown: bool,
+	focused_since_show: bool,
+	last_logical_size: Option<LogicalSize<f64>>,
+	pending_position: Option<(i32, i32)>,
+	occluded: bool,
+	visibility_changed: Option<VisibilityHook>,
+}
+impl Presentation {
+	fn new(shown: bool, visibility_changed: Option<VisibilityHook>) -> Self {
+		Self {
+			output: None,
+			shown,
+			focused_since_show: false,
+			last_logical_size: None,
+			pending_position: None,
+			occluded: false,
+			visibility_changed,
+		}
+	}
+	fn set_shown(&mut self, shown: bool) {
+		let prev = self.shown;
+		self.shown = shown;
+		notify_visibility_transition(&mut self.visibility_changed, prev, shown);
+	}
+	fn reset_transient(&mut self) {
+		self.focused_since_show = false;
+		self.pending_position = None;
+	}
+	fn retire_reset(&mut self, shown: bool) {
+		self.set_shown(shown);
+		self.reset_transient();
+		self.last_logical_size = None;
+	}
+	fn transfer_from(&mut self, src: &mut Self, reset_src_shown: Option<bool>) {
+		let prev = self.shown;
+		self.shown = src.shown;
+		self.focused_since_show = src.focused_since_show;
+		self.last_logical_size = src.last_logical_size;
+		self.pending_position = src.pending_position;
+		src.reset_transient();
+		if let Some(shown) = reset_src_shown {
+			src.shown = shown;
+			src.last_logical_size = None;
+		}
+		notify_visibility_transition(&mut self.visibility_changed, prev, self.shown);
+	}
+}
 pub struct WindowSpec<S, K> {
 	joined: bool,
 	satellite: Option<docking::Satellite<S, K>>,
@@ -394,17 +444,11 @@ pub struct WindowSpec<S, K> {
 	pages: Vec<Page<S, K>>,
 	path: Vec<usize>,
 	host: Host<K>,
-	output: Option<Output>,
 	generation: u64,
 	visible: bool,
-	window_shown: bool,
-	visibility_changed: Option<VisibilityHook>,
-	focused_since_show: bool,
-	last_logical_size: Option<LogicalSize<f64>>,
-	pending_position: Option<(i32, i32)>,
+	present: Presentation,
 	notified: bool,
 	dirty: bool,
-	occluded: bool,
 	frames: u64,
 	pointer: Pointer<K>,
 	#[cfg(windows)]
@@ -427,17 +471,11 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 			satellite: None,
 			path: vec![0],
 			host,
-			output: None,
 			generation: 0,
 			visible: false,
-			window_shown,
-			visibility_changed,
-			focused_since_show: false,
-			last_logical_size: None,
-			pending_position: None,
+			present: Presentation::new(window_shown, visibility_changed),
 			notified: false,
 			dirty: true,
-			occluded: false,
 			frames: 0,
 			layers: layers::State::default(),
 			pointer: Pointer { at: None, press: None },
@@ -455,7 +493,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 	/// hit-test request instead of silently using an interactive fallback.
 	pub fn passive(mut self) -> Self {
 		self.passive = true;
-		self.window_shown = false;
+		self.present.shown = false;
 		self.options.attributes = self.options.attributes.with_active(false).with_visible(false);
 		self
 	}
@@ -469,22 +507,17 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 		}
 	}
 	fn set_window_shown(&mut self, shown: bool) {
-		let prev = self.window_shown;
-		self.window_shown = shown;
-		notify_visibility_transition(&mut self.visibility_changed, prev, shown);
+		self.present.set_shown(shown);
 	}
 	fn retire(&mut self) -> Result<()> {
 		self.hide();
-		self.set_window_shown(self.options.attributes.visible && !self.passive);
-		self.focused_since_show = false;
-		self.last_logical_size = None;
-		self.pending_position = None;
+		self.present.retire_reset(self.options.attributes.visible && !self.passive);
 		self.notified = false;
 		self.generation = self.generation.checked_add(1).ok_or("window generation exhausted")?;
 		Ok(())
 	}
 	fn arrange(&mut self, s: &S) -> Result<()> {
-		let Some(o) = &self.output else { return Ok(()) };
+		let Some(o) = &self.present.output else { return Ok(()) };
 		let Some(comp) = &self.pages[self.index()].composition else {
 			return Ok(());
 		};
@@ -559,7 +592,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 			}
 			self.dirty |= old.form != next.form || old.form_revision != next.form_revision;
 		}
-		if self.layers.update(next, viewport) && self.window_shown && !self.occluded && o.window.is_minimized() != Some(true) {
+		if self.layers.update(next, viewport) && self.present.shown && !self.present.occluded && o.window.is_minimized() != Some(true) {
 			o.window.request_redraw()
 		}
 		Ok(())
@@ -574,9 +607,9 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 	fn redraw(&mut self) {
 		self.layers.cache.reset();
 		self.dirty = true;
-		if let Some(o) = &self.output
-			&& self.window_shown
-			&& !self.occluded
+		if let Some(o) = &self.present.output
+			&& self.present.shown
+			&& !self.present.occluded
 			&& o.window.is_minimized() != Some(true)
 		{
 			o.window.request_redraw()
@@ -589,21 +622,21 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 	fn rebind(&mut self, output: Option<Output>) -> Option<Output> {
 		let j = self.index();
 		let p = &mut self.pages[j];
-		p.panes.suspend(self.output.as_ref().map(|o| o.window.as_ref()));
+		p.panes.suspend(self.present.output.as_ref().map(|o| o.window.as_ref()));
 		p.form.set_active(false);
-		if let Some(o) = &self.output {
+		if let Some(o) = &self.present.output {
 			o.window.set_ime_allowed(false);
 		}
 		self.host = Host::default();
 		self.host.router.style = self.options.style;
-		let old = std::mem::replace(&mut self.output, output);
+		let old = std::mem::replace(&mut self.present.output, output);
 		p.panes
-			.resume(&mut p.form, self.output.as_ref().is_some_and(|o| o.window.has_focus()));
-		if let Some(o) = &self.output {
+			.resume(&mut p.form, self.present.output.as_ref().is_some_and(|o| o.window.has_focus()));
+		if let Some(o) = &self.present.output {
 			self.host.sync_ime(&p.form, &o.window);
 			p.panes.sync(&o.window);
 		}
-		self.occluded = false;
+		self.present.occluded = false;
 		self.pointer.at = None;
 		#[cfg(windows)]
 		{
@@ -645,7 +678,9 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 		) {
 			self.generation = self.generation.checked_add(1).ok_or("page generation exhausted")?;
 		}
-		let was_pane = self.pages[old].panes.suspend(self.output.as_ref().map(|o| o.window.as_ref()));
+		let was_pane = self.pages[old]
+			.panes
+			.suspend(self.present.output.as_ref().map(|o| o.window.as_ref()));
 		let active = self.pages[old].form.is_active() || was_pane;
 		self.pages[old].form.set_active(false);
 		self.pages[i].enter(model, self.options.style)?;
@@ -654,14 +689,14 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 		self.host = Host::default();
 		self.host.router.style = self.options.style;
 		self.invalidate();
-		if let Some(o) = &self.output {
+		if let Some(o) = &self.present.output {
 			self.host.sync_ime(&self.pages[i].form, &o.window)
 		}
 		Ok(())
 	}
 	fn hide(&mut self) {
 		self.visible = false;
-		self.output = None;
+		self.present.output = None;
 		let i = self.index();
 		self.pages[i].form.set_active(false);
 		self.pages[i].panes.suspend(None);
@@ -677,7 +712,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 	fn pointer(&mut self, s: &S, event: &WindowEvent) -> Option<K> {
 		let page = &self.pages[self.index()];
 		let side = page.side.as_ref();
-		let window = &self.output.as_ref()?.window;
+		let window = &self.present.output.as_ref()?.window;
 		let z = window.scale_factor() as f32;
 		match event {
 			WindowEvent::CursorMoved { position, .. } => {
@@ -781,30 +816,16 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 			return false;
 		}
 		if join {
-			if !main.window_shown || !child.window_shown || main.output.is_none() || child.output.is_none() {
+			if !main.present.shown || !child.present.shown || main.present.output.is_none() || child.present.output.is_none() {
 				return false;
 			}
 			let out = main.rebind(None);
 			child.rebind(out);
-			child.window_shown = main.window_shown;
-			child.focused_since_show = main.focused_since_show;
-			child.last_logical_size = main.last_logical_size;
-			child.pending_position = main.pending_position;
-			main.focused_since_show = false;
-			main.pending_position = None;
+			child.present.transfer_from(&mut main.present, None);
 		} else {
 			let out = child.rebind(None);
 			main.rebind(out);
-			let prev_main_shown = main.window_shown;
-			main.window_shown = child.window_shown;
-			main.focused_since_show = child.focused_since_show;
-			main.last_logical_size = child.last_logical_size;
-			main.pending_position = child.pending_position;
-			child.window_shown = !child.passive;
-			child.focused_since_show = false;
-			child.last_logical_size = None;
-			child.pending_position = None;
-			notify_visibility_transition(&mut main.visibility_changed, prev_main_shown, main.window_shown);
+			main.present.transfer_from(&mut child.present, Some(!child.passive));
 		}
 		child.joined = join;
 		true
@@ -915,7 +936,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 		let events = EventLoop::new()?;
 		events.set_control_flow(ControlFlow::Wait);
 		let (send, recv) = mpsc::channel();
-		let initial_vis = self.windows.first().is_some_and(|w| w.window_shown);
+		let initial_vis = self.windows.first().is_some_and(|w| w.present.shown);
 		let wake = Wake::new(events.create_proxy(), initial_vis);
 		let fonts = match self.fonts.take() {
 			Some(f) => f,
@@ -967,14 +988,14 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 	}
 	fn sync_primary_visibility(&self) {
 		let idx = self.primary_index();
-		let shown = self.desktop.windows.get(idx).is_some_and(|w| w.window_shown);
+		let shown = self.desktop.windows.get(idx).is_some_and(|w| w.present.shown);
 		self.wake.visible.store(shown, Ordering::Release);
 	}
 	fn restore_window_focus(&mut self, i: usize) {
 		let w = &mut self.desktop.windows[i];
-		if let Some(out) = &w.output {
+		if let Some(out) = &w.present.output {
 			let focused = out.window.has_focus();
-			w.focused_since_show = focused;
+			w.present.focused_since_show = focused;
 			let j = w.index();
 			let page = &mut w.pages[j];
 			let view_focused = page.input.as_ref().is_some_and(|r| r.focused());
@@ -985,10 +1006,10 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 	}
 	fn drive(&mut self, events: &ActiveEventLoop, i: usize, event: Option<WindowEvent>) -> Result<()> {
 		let primary_idx = self.primary_index();
-		if matches!(event, Some(WindowEvent::Focused(true))) && self.desktop.windows[i].window_shown {
-			self.desktop.windows[i].focused_since_show = true;
+		if matches!(event, Some(WindowEvent::Focused(true))) && self.desktop.windows[i].present.shown {
+			self.desktop.windows[i].present.focused_since_show = true;
 		}
-		if !self.desktop.windows[i].window_shown
+		if !self.desktop.windows[i].present.shown
 			&& let Some(ev) = event.as_ref()
 			&& !should_process_hidden_event(ev)
 		{
@@ -1080,7 +1101,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 		{
 			let blocked = page.view_blocked() || w.scrubbing.is_some() || w.layers.press.is_some();
 			let route = page.input.as_mut().unwrap();
-			let focused = w.output.as_ref().is_some_and(|o| o.window.has_focus());
+			let focused = w.present.output.as_ref().is_some_and(|o| o.window.has_focus());
 			let was = route.focused();
 			let mods = w.host.router.modifiers();
 			let (consume, changed) = if !blocked
@@ -1095,7 +1116,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			};
 			if was != route.focused() {
 				page.panes.resume(&mut page.form, focused && !route.focused());
-				if let Some(output) = &w.output {
+				if let Some(output) = &w.present.output {
 					w.host.sync_ime(&page.form, &output.window);
 					page.panes.sync(&output.window)
 				}
@@ -1119,7 +1140,10 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 					button: MouseButton::Left,
 					state: ElementState::Pressed,
 					..
-				}) if w.output.as_ref().is_some_and(|o| o.window.has_focus()) && !page.form.composing() && !page.panes.composing() => {
+				}) if w.present.output.as_ref().is_some_and(|o| o.window.has_focus())
+					&& !page.form.composing()
+					&& !page.panes.composing() =>
+				{
 					w.scrubbing = l
 						.top(x, y)
 						.filter(|v| page.scrubs.iter().any(|(id, _)| *id == v.id))
@@ -1170,7 +1194,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				}
 			}
 		}
-		if let (Some(e), Some(o), Some(layout)) = (&event, &w.output, &mut w.layers.layout)
+		if let (Some(e), Some(o), Some(layout)) = (&event, &w.present.output, &mut w.layers.layout)
 			&& !page.panes.is_empty()
 		{
 			let result = page.panes.route(
@@ -1216,11 +1240,11 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				layers::Renderer::Scoped(_, f) => f(model, (w.id, page.id), v, c),
 			}
 		};
-		let was_shown = w.window_shown;
+		let was_shown = w.present.shown;
 		let visible_flag = if i == primary_idx {
 			self.wake.visible.clone()
 		} else {
-			Arc::new(AtomicBool::new(w.window_shown))
+			Arc::new(AtomicBool::new(w.present.shown))
 		};
 		let mut driver = App {
 			mount: page.composition.as_ref().map(|comp| layers::Mount {
@@ -1233,19 +1257,19 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			form: &mut page.form,
 			fonts: &mut self.fonts,
 			clip: &mut self.clip,
-			output: w.output.take(),
+			output: w.present.output.take(),
 			pending: self.wake.pending.clone(),
 			visibility: self.wake.visibility.clone(),
 			visible_flag,
-			shown: w.window_shown,
-			focused_since_show: w.focused_since_show,
+			shown: w.present.shown,
+			focused_since_show: w.present.focused_since_show,
 			wayland: self.wayland,
 			resumed: self.resumed,
-			last_logical_size: w.last_logical_size,
+			last_logical_size: w.present.last_logical_size,
 			suppressed_destroy: None,
-			pending_position: w.pending_position,
+			pending_position: w.present.pending_position,
 			dirty: w.dirty,
-			occluded: w.occluded,
+			occluded: w.present.occluded,
 			error: None,
 			placement: PlacementTracker::default(),
 			placement_exit: None,
@@ -1295,32 +1319,30 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 		let occluded = driver.occluded;
 		let frames = driver.finished.frames;
 		drop(driver);
-		let prev_shown = w.window_shown;
-		w.window_shown = shown;
-		notify_visibility_transition(&mut w.visibility_changed, prev_shown, shown);
-		w.focused_since_show = focused_since_show;
-		w.last_logical_size = last_logical_size;
-		w.pending_position = pending_position;
+		w.present.set_shown(shown);
+		w.present.focused_since_show = focused_since_show;
+		w.present.last_logical_size = last_logical_size;
+		w.present.pending_position = pending_position;
 		w.dirty = dirty;
-		w.occluded = occluded;
+		w.present.occluded = occluded;
 		w.frames = frames;
-		w.output = output;
-		let just_hidden = was_shown && !w.window_shown;
+		w.present.output = output;
+		let just_hidden = was_shown && !w.present.shown;
 		if just_hidden {
-			page.panes.suspend(w.output.as_ref().map(|o| o.window.as_ref()));
+			page.panes.suspend(w.present.output.as_ref().map(|o| o.window.as_ref()));
 		}
 		if i == primary_idx {
-			self.wake.visible.store(w.window_shown, Ordering::Release);
+			self.wake.visible.store(w.present.shown, Ordering::Release);
 		}
-		if let Some(o) = &w.output {
+		if let Some(o) = &w.present.output {
 			page.panes.sync(&o.window);
 		}
 		if let Some(id) = clicked {
 			signal = Some(Signal::Input(page.activate_layer(id)));
 			w.layers.cache.invalidate_form();
 			w.dirty = true;
-			if w.window_shown
-				&& let Some(o) = &w.output
+			if w.present.shown
+				&& let Some(o) = &w.present.output
 			{
 				o.window.request_redraw()
 			}
@@ -1436,38 +1458,43 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 					let j = child.index();
 					child.pages[j].enter(&self.desktop.model, child.options.style)?;
 					child.visible = true;
-					let prev_shown = child.window_shown;
+					let prev_shown = child.present.shown;
 					let target_shown = !child.passive;
 					if self.resumed {
-						child.window_shown = target_shown;
+						child.present.shown = target_shown;
 						if let Err(err) = self.drive(events, index, None) {
-							self.desktop.windows[index].window_shown = prev_shown;
+							self.desktop.windows[index].present.shown = prev_shown;
 							return Err(err);
 						}
-						let now = self.desktop.windows[index].window_shown;
-						notify_visibility_transition(&mut self.desktop.windows[index].visibility_changed, prev_shown, now);
+						let now = self.desktop.windows[index].present.shown;
+						notify_visibility_transition(&mut self.desktop.windows[index].present.visibility_changed, prev_shown, now);
 					} else {
 						child.set_window_shown(target_shown);
 					}
-				} else if should_reopen_window_on_effect_open(child.visible, child.output.is_some(), is_suspended_main, self.resumed) {
-					let prev_shown = child.window_shown;
-					child.window_shown = !child.passive;
+				} else if should_reopen_window_on_effect_open(
+					child.visible,
+					child.present.output.is_some(),
+					is_suspended_main,
+					self.resumed,
+				) {
+					let prev_shown = child.present.shown;
+					child.present.shown = !child.passive;
 					if let Err(err) = self.drive(events, index, None) {
-						self.desktop.windows[index].window_shown = prev_shown;
+						self.desktop.windows[index].present.shown = prev_shown;
 						return Err(err);
 					}
-					let now = self.desktop.windows[index].window_shown;
-					notify_visibility_transition(&mut self.desktop.windows[index].visibility_changed, prev_shown, now);
-				} else if !child.passive && child.output.is_some() {
-					if !child.window_shown {
+					let now = self.desktop.windows[index].present.shown;
+					notify_visibility_transition(&mut self.desktop.windows[index].present.visibility_changed, prev_shown, now);
+				} else if !child.passive && child.present.output.is_some() {
+					if !child.present.shown {
 						child.set_window_shown(true);
-						let o = child.output.as_ref().unwrap();
+						let o = child.present.output.as_ref().unwrap();
 						o.window.set_minimized(false);
 						o.window.set_visible(true);
 						child.dirty = true;
 						o.window.request_redraw();
 					}
-					child.output.as_ref().unwrap().window.focus_window();
+					child.present.output.as_ref().unwrap().window.focus_window();
 					self.restore_window_focus(index);
 					self.desktop.windows[index].arrange(&self.desktop.model)?;
 				}
@@ -1527,10 +1554,10 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 		let any_joined = self.desktop.windows.iter().any(|c| c.joined);
 		for i in 0..self.desktop.windows.len() {
 			let w = &self.desktop.windows[i];
-			if !w.visible || (i == 0 && any_joined) || w.output.is_some() {
+			if !w.visible || (i == 0 && any_joined) || w.present.output.is_some() {
 				continue;
 			}
-			if self.wayland && !w.window_shown && !w.passive {
+			if self.wayland && !w.present.shown && !w.passive {
 				// Defer native surface creation on Wayland, but still deliver Opened
 				// once so resident apps capture ReplyTo before showing the window.
 				if !w.notified {
@@ -1563,12 +1590,17 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 		let target = self.primary_index();
 		match self.wake.take_visibility() {
 			Some(cmd @ VisibilityCmd::Show { position }) => {
-				let action = plan_visibility_cmd(cmd, self.desktop.windows[target].output.is_some(), self.resumed, self.wayland);
+				let action = plan_visibility_cmd(
+					cmd,
+					self.desktop.windows[target].present.output.is_some(),
+					self.resumed,
+					self.wayland,
+				);
 				match action {
 					VisibilityAction::ShowExisting { position } => {
 						let w = &mut self.desktop.windows[target];
 						w.set_window_shown(true);
-						let out = w.output.as_ref().unwrap();
+						let out = w.present.output.as_ref().unwrap();
 						if let Some((x, y)) = position {
 							out.window.set_outer_position(PhysicalPosition::new(x, y));
 						}
@@ -1585,24 +1617,24 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 					}
 					VisibilityAction::CreateWindow => {
 						let w = &mut self.desktop.windows[target];
-						let prev_shown = w.window_shown;
-						w.pending_position = position;
+						let prev_shown = w.present.shown;
+						w.present.pending_position = position;
 						if w.visible {
-							w.window_shown = true;
+							w.present.shown = true;
 							if let Err(err) = self.drive(e, target, None) {
-								self.desktop.windows[target].window_shown = prev_shown;
+								self.desktop.windows[target].present.shown = prev_shown;
 								self.fail(e, err);
 								return;
 							}
-							let now = self.desktop.windows[target].window_shown;
-							notify_visibility_transition(&mut self.desktop.windows[target].visibility_changed, prev_shown, now);
+							let now = self.desktop.windows[target].present.shown;
+							notify_visibility_transition(&mut self.desktop.windows[target].present.visibility_changed, prev_shown, now);
 						} else {
 							w.set_window_shown(true);
 						}
 					}
 					_ => {
 						let w = &mut self.desktop.windows[target];
-						w.pending_position = position;
+						w.present.pending_position = position;
 						w.set_window_shown(true);
 					}
 				}
@@ -1614,8 +1646,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				let (model, windows) = (&mut self.desktop.model, &mut self.desktop.windows);
 				let w = &mut windows[target];
 				w.set_window_shown(false);
-				w.focused_since_show = false;
-				w.pending_position = None;
+				w.present.reset_transient();
 				w.scrubbing = None;
 				w.pointer.at = None;
 				w.pointer.press = None;
@@ -1624,18 +1655,19 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				if let Some(input) = &mut w.pages[idx].input {
 					input.reset(model);
 				}
-				w.pages[idx].panes.suspend(w.output.as_ref().map(|o| o.window.as_ref()));
+				w.pages[idx].panes.suspend(w.present.output.as_ref().map(|o| o.window.as_ref()));
 				w.pages[idx].form.set_active(false);
 				w.host.router.invalidate();
 				w.dirty = true;
-				if let Some(out) = &w.output {
+				if let Some(out) = &w.present.output {
+					w.host.sync_ime(&w.pages[idx].form, &out.window);
+					let action = plan_visibility_cmd(VisibilityCmd::Hide, true, self.resumed, self.wayland);
 					let size = out.window.inner_size();
 					if size.width > 0 && size.height > 0 {
-						w.last_logical_size = Some(size.to_logical::<f64>(out.window.scale_factor()));
+						w.present.last_logical_size = Some(size.to_logical::<f64>(out.window.scale_factor()));
 					}
-					w.host.sync_ime(&w.pages[idx].form, &out.window);
-					match plan_visibility_cmd(VisibilityCmd::Hide, true, self.resumed, self.wayland) {
-						VisibilityAction::DestroyWayland => w.output = None,
+					match action {
+						VisibilityAction::DestroyWayland => w.present.output = None,
 						VisibilityAction::HideExisting => out.window.set_visible(false),
 						_ => {}
 					}
@@ -1668,7 +1700,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 			.desktop
 			.windows
 			.iter()
-			.position(|w| w.output.as_ref().is_some_and(|o| o.window.id() == id))
+			.position(|w| w.present.output.as_ref().is_some_and(|o| o.window.id() == id))
 		else {
 			return;
 		};
@@ -1704,7 +1736,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 	fn about_to_wait(&mut self, e: &ActiveEventLoop) {
 		let mut next = None;
 		for w in &mut self.desktop.windows {
-			if !w.visible || !w.window_shown || w.occluded {
+			if !w.visible || !w.present.shown || w.present.occluded {
 				continue;
 			}
 			let i = w.index();
@@ -1822,19 +1854,19 @@ mod tests {
 	#[test]
 	fn passive_and_retire_maintain_window_shown() {
 		let p = window(1).passive();
-		assert!(!p.window_shown);
+		assert!(!p.present.shown);
 		assert!(!p.options.attributes.visible);
 
 		let mut w = window(2);
-		assert!(w.window_shown);
-		assert_eq!(w.last_logical_size, None);
-		w.window_shown = false;
-		w.pending_position = Some((10, 20));
-		w.last_logical_size = Some(LogicalSize::new(640., 480.));
+		assert!(w.present.shown);
+		assert_eq!(w.present.last_logical_size, None);
+		w.present.shown = false;
+		w.present.pending_position = Some((10, 20));
+		w.present.last_logical_size = Some(LogicalSize::new(640., 480.));
 		w.retire().unwrap();
-		assert!(w.window_shown);
-		assert_eq!(w.pending_position, None);
-		assert_eq!(w.last_logical_size, None);
+		assert!(w.present.shown);
+		assert_eq!(w.present.pending_position, None);
+		assert_eq!(w.present.last_logical_size, None);
 	}
 
 	#[test]
@@ -1893,7 +1925,7 @@ mod tests {
 		// Both lack Output -> Join must be rejected uniformly across backends.
 		assert!(!d.transfer_screen(1, true));
 		// Even with flags toggled, missing Output blocks Join.
-		d.windows[0].window_shown = false;
+		d.windows[0].present.shown = false;
 		assert!(!d.transfer_screen(1, true));
 	}
 
@@ -1910,9 +1942,9 @@ mod tests {
 		d.windows[1].visible = true;
 		assert_eq!(d.target(addr), Some(1));
 		// Retire increments generation and resets last_logical_size.
-		d.windows[1].last_logical_size = Some(LogicalSize::new(500., 400.));
+		d.windows[1].present.last_logical_size = Some(LogicalSize::new(500., 400.));
 		d.windows[1].retire().unwrap();
-		assert_eq!(d.windows[1].last_logical_size, None);
+		assert_eq!(d.windows[1].present.last_logical_size, None);
 		d.windows[1].visible = true;
 		assert_eq!(d.target(addr), None);
 		assert_eq!(d.target(d.windows[1].address()), Some(1));
@@ -1927,7 +1959,7 @@ mod tests {
 		let mut opts = Options::new("Observed", 320).on_visibility_changed(move |v| log_cb.borrow_mut().push(v));
 		opts.attributes = opts.attributes.with_visible(false);
 		let mut w: WindowSpec<u32, u32> = WindowSpec::new(1, opts, page(10));
-		assert!(!w.window_shown);
+		assert!(!w.present.shown);
 		assert!(log.borrow().is_empty());
 		w.set_window_shown(false);
 		w.set_window_shown(true);

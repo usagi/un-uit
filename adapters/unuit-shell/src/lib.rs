@@ -6,6 +6,14 @@
 //! `desktop` feature — the multi-pane [`shell`] runtime (`Desktop`, `Page`,
 //! `ReplyTo`) and declarative [`app::App`] settings shell.
 //!
+//! ## External type exposure policy (3.0)
+//!
+//! - Clipboard failures are exposed through the opaque [`ClipboardError`] type
+//!   (no direct `arboard` error leakage).
+//! - `Options::on_window_created` and `Options::try_on_window_created`
+//!   intentionally expose `&winit::window::Window` so callers can apply OS
+//!   styling safely via `HasWindowHandle` without adding `unsafe` to this crate.
+//!
 //! `unuit-shell` consolidates native desktop windowing into one crate.
 //! For standalone CPU rendering without windows, use `unuit-canvas`.
 //! For Japanese `kinsoku` / ellipsis text shaping, use `unuit-text`.
@@ -15,6 +23,7 @@
 pub use unuit_canvas as canvas;
 pub use unuit_canvas::PixelGrid;
 pub use unuit_ui as ui;
+pub use unuit_ui::ClipboardError;
 
 mod native;
 #[cfg(feature = "system-fonts")]

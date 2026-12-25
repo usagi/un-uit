@@ -12,7 +12,7 @@ use std::{
 use unuit::Bounds;
 use unuit::area;
 use unuit_ui::{
-	Failure, Form, Outcome, PanelStyle, SystemClipboard,
+	ClipboardError, Failure, Form, Outcome, PanelStyle, SystemClipboard,
 	dialog::DialogHost,
 	software::{Canvas, Fonts, Run},
 };
@@ -317,12 +317,13 @@ impl Wake {
 		take_visibility_cmd(&self.visibility)
 	}
 }
+#[non_exhaustive]
 pub enum Event<'a, K> {
 	Ready(Wake),
 	Refresh,
 	Input(Outcome<K>),
 	Shortcut(&'a KeyEvent, ModifiersState),
-	Rejected(Failure<arboard::Error>),
+	Rejected(Failure<ClipboardError>),
 	CloseRequested,
 }
 /// Keep leaves the window open, including after a close request.
@@ -1081,5 +1082,11 @@ mod tests {
 		notify_visibility_transition(&mut hook, false, false);
 		assert_eq!(*log.borrow(), vec![true, false]);
 		assert!(hook.is_some());
+	}
+
+	#[test]
+	fn clipboard_error_is_opaque_std_error() {
+		fn assert_std_error<T: std::fmt::Debug + std::fmt::Display + std::error::Error>() {}
+		assert_std_error::<ClipboardError>();
 	}
 }

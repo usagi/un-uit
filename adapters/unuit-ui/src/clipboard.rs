@@ -46,6 +46,32 @@ impl Field {
 		})
 	}
 }
+/// Opaque clipboard failure returned by [`SystemClipboard`].
+/// Hides the underlying clipboard crate error type so backend upgrades remain non-breaking.
+#[cfg(feature = "clipboard")]
+pub struct ClipboardError(arboard::Error);
+
+#[cfg(feature = "clipboard")]
+impl std::fmt::Debug for ClipboardError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_tuple("ClipboardError").field(&self.0).finish()
+	}
+}
+
+#[cfg(feature = "clipboard")]
+impl std::fmt::Display for ClipboardError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		std::fmt::Display::fmt(&self.0, f)
+	}
+}
+
+#[cfg(feature = "clipboard")]
+impl std::error::Error for ClipboardError {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		Some(&self.0)
+	}
+}
+
 /// Lazy Unicode text clipboard for Windows and X11. Keep one per application
 /// alive for X11 selection ownership. Native Wayland hosts can supply Clipboard.
 #[cfg(feature = "clipboard")]
@@ -53,20 +79,20 @@ impl Field {
 pub struct SystemClipboard(Option<arboard::Clipboard>);
 #[cfg(feature = "clipboard")]
 impl SystemClipboard {
-	fn get(&mut self) -> Result<&mut arboard::Clipboard, arboard::Error> {
+	fn get(&mut self) -> Result<&mut arboard::Clipboard, ClipboardError> {
 		if self.0.is_none() {
-			self.0 = Some(arboard::Clipboard::new()?);
+			self.0 = Some(arboard::Clipboard::new().map_err(ClipboardError)?);
 		}
 		Ok(self.0.as_mut().unwrap())
 	}
 }
 #[cfg(feature = "clipboard")]
 impl Clipboard for SystemClipboard {
-	type Failure = arboard::Error;
+	type Failure = ClipboardError;
 	fn read(&mut self) -> Result<String, Self::Failure> {
-		self.get()?.get_text()
+		self.get()?.get_text().map_err(ClipboardError)
 	}
 	fn write(&mut self, s: &str) -> Result<(), Self::Failure> {
-		self.get()?.set_text(s)
+		self.get()?.set_text(s).map_err(ClipboardError)
 	}
 }

@@ -89,7 +89,11 @@ impl Session {
 				if desktop.model.changes.project.is_some() && matches!(signal, Signal::Message(_)) {
 					let list = &mut desktop.model.changes.visible;
 					list.clear();
-					for w in desktop.windows.iter().filter(|w| w.visible && !w.occluded && w.output.is_some()) {
+					for w in desktop
+						.windows
+						.iter()
+						.filter(|w| w.visible && !w.present.occluded && w.present.output.is_some())
+					{
 						let site = (w.id, w.pages[w.index()].id);
 						if let Some(layout) = &w.layers.layout {
 							for v in &desktop.model.panels[&site].plan.views {

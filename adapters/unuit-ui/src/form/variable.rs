@@ -261,9 +261,7 @@ impl<K: Copy + Eq> Form<K> {
 	}
 	/// Shell wheel routing is independent of the keyboard owner.
 	#[cfg(feature = "routing")]
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn wheel_at(&mut self, x: f32, y: f32, dy: f32) -> bool {
+	pub(crate) fn wheel_at(&mut self, x: f32, y: f32, dy: f32) -> bool {
 		if let Some((Some(id), _, _)) = self.scroll_at(x, y) {
 			return self.group_mut(id).and_then(|g| g.flow.as_mut()).is_some_and(|f| f.scroll.by(dy));
 		}

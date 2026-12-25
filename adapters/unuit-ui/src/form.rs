@@ -277,14 +277,10 @@ impl<K: Copy + Eq> Form<K> {
 		Ok(form)
 	}
 	#[cfg(feature = "forms")]
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn screen_ids(&self) -> impl Iterator<Item = K> + '_ {
+	pub(crate) fn screen_ids(&self) -> impl Iterator<Item = K> + '_ {
 		self.controls.iter().map(|c| c.id)
 	}
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn index(&self, id: K) -> Option<usize> {
+	pub(crate) fn index(&self, id: K) -> Option<usize> {
 		self.controls.iter().position(|c| c.id == id)
 	}
 	pub fn push(&mut self, c: Control<K>) -> Result<(), K> {
@@ -336,9 +332,7 @@ impl<K: Copy + Eq> Form<K> {
 		true
 	}
 	#[cfg(feature = "forms")]
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn load_flag(&mut self, id: K, on: bool) -> bool {
+	pub(crate) fn load_flag(&mut self, id: K, on: bool) -> bool {
 		let Some(i) = self.index(id) else { return false };
 		let Kind::Toggle(v) = &mut self.controls[i].kind else {
 			return false;
@@ -347,9 +341,7 @@ impl<K: Copy + Eq> Form<K> {
 		true
 	}
 	#[cfg(feature = "forms")]
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn load_row(&mut self, id: K, row: Option<K>) -> bool {
+	pub(crate) fn load_row(&mut self, id: K, row: Option<K>) -> bool {
 		let Some(g) = self.group_mut(id) else { return false };
 		if let Some(key) = row {
 			let Some(i) = g.options.iter().position(|o| o.id == key && o.enabled) else {
@@ -531,9 +523,7 @@ impl<K: Copy + Eq> Form<K> {
 		self.active_focus().and_then(|id| self.field(id)).is_some_and(Field::composing)
 	}
 	#[cfg(feature = "forms")]
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn tab_edge(&self, reverse: bool) -> Option<K> {
+	pub(crate) fn tab_edge(&self, reverse: bool) -> Option<K> {
 		let mut enabled = self.controls.iter().filter(|c| self.enabled(c.id));
 		if reverse { enabled.next_back() } else { enabled.next() }.map(|c| c.id)
 	}
@@ -764,9 +754,7 @@ impl<K: Copy + Eq> Form<K> {
 
 #[cfg(feature = "live")]
 impl<K: Copy + Eq> Form<K> {
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn movable(&self) -> bool {
+	pub(crate) fn movable(&self) -> bool {
 		#[cfg(feature = "repeat")]
 		if self.repeated.is_some() {
 			return false;
@@ -781,9 +769,7 @@ impl<K: Copy + Eq> Form<K> {
 		}
 		self.split.is_none()
 	}
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn transfer_control(&mut self, id: K, to: &mut Self) {
+	pub(crate) fn transfer_control(&mut self, id: K, to: &mut Self) {
 		let i = self.index(id).expect("verified transfer");
 		if self.focus == Some(id) {
 			self.focus = None;
@@ -796,37 +782,27 @@ impl<K: Copy + Eq> Form<K> {
 			to.reveal_row = self.reveal_row.take()
 		}
 	}
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn validate_order(&self, order: &[K]) -> Result<(), String> {
+	pub(crate) fn validate_order(&self, order: &[K]) -> Result<(), String> {
 		if self.split.is_some() || order.len() != self.controls.len() || self.controls.iter().any(|c| !order.contains(&c.id)) {
 			return Err("live reorder requires the same controls and no custom split".into());
 		}
 		Ok(())
 	}
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn reorder_controls(&mut self, order: &[K]) {
+	pub(crate) fn reorder_controls(&mut self, order: &[K]) {
 		// Move the controls themselves, retaining drafts, history and focus by ID.
 		for (i, &id) in order.iter().enumerate() {
 			let j = self.index(id).unwrap();
 			self.controls.swap(i, j)
 		}
 	}
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn adopt_columns(&mut self, layout: Self) {
+	pub(crate) fn adopt_columns(&mut self, layout: Self) {
 		self.split = None;
 		self.columns = layout.columns
 	}
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn has_spec(&self, id: K) -> bool {
+	pub(crate) fn has_spec(&self, id: K) -> bool {
 		self.index(id).is_some_and(|i| self.controls[i].spec.is_some())
 	}
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn live_caption(&mut self, id: K, label: String) {
+	pub(crate) fn live_caption(&mut self, id: K, label: String) {
 		if let Some(i) = self.index(id)
 			&& let Some(controls::Visual::Check(c)) = self.controls[i].visual.as_deref_mut()
 		{
@@ -835,15 +811,11 @@ impl<K: Copy + Eq> Form<K> {
 			self.set_action_label(id, label);
 		}
 	}
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn live_label(&mut self, id: K, label: String) {
+	pub(crate) fn live_label(&mut self, id: K, label: String) {
 		let i = self.index(id).unwrap();
 		self.controls[i].spec.as_mut().unwrap().owned_label = Some(label.into());
 	}
-	#[doc(hidden)]
-	#[deprecated(since = "2.2.0", note = "internal unuit-shell bridge; removed in 3.0")]
-	pub fn live_span(&mut self, id: K, span: u8) {
+	pub(crate) fn live_span(&mut self, id: K, span: u8) {
 		let i = self.index(id).unwrap();
 		self.controls[i].span = if span == 0 { usize::MAX } else { usize::from(span) }
 	}

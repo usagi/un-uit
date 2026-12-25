@@ -1871,9 +1871,8 @@ dependencies = [
 
 [[package]]
 name = "unuit-shell"
-version = "2.3.0"
+version = "3.0.0"
 dependencies = [
- "arboard",
  "softbuffer",
  "unuit",
  "unuit-canvas",
@@ -1893,7 +1892,7 @@ dependencies = [
 
 [[package]]
 name = "unuit-ui"
-version = "2.3.0"
+version = "3.0.0"
 dependencies = [
  "arboard",
  "toml",

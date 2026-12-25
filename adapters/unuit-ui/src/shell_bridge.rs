@@ -1,6 +1,5 @@
 //! Internal bridge used exclusively by `unuit-shell`.
 //! Kept out of inherent `impl` blocks so IDE autocomplete stays clean for consumers.
-#![allow(deprecated)]
 use crate::Form;
 #[cfg(all(feature = "data", feature = "routing"))]
 use crate::dialog::DialogHost;
