@@ -23,6 +23,7 @@
 //! | Equal-height table / grid + row context menu | `data` | `Grid`, `GridEvent::Menu` |
 //! | Connected folder-tab sheet geometry / painter | `forms` / `expressive` | `tab_sheet::TabSheetLayout`, `tab_sheet::paint_frame` |
 //! | 3-state secret input (`Keep` / `Replace` / `Delete`) | `secret` | `SecretEdit`, `Field::is_secret` |
+//! | Standard keys and 3D gestures from winit events, shortcut defaults | `controls` | `controls::STANDARD`, `controls::key`, `controls::chord` |
 //! | Event routing, dialogs, shortcuts, palette, settings | `routing` | `routing::Router`, `dialog::DialogHost`, `settings`, `commands::Catalog` |
 //! | State-retaining workspace tabs, menu bar & bindings | `workspace` | `workspace::Workspace`, `binding` |
 //! | CPU 2D renderer adapter & OS font discovery | `canvas`, `system-fonts` | `software::Canvas`, `software::Fonts`, `software::Measure` |
@@ -50,6 +51,8 @@ mod secret;
 pub use secret::SecretEdit;
 #[cfg(feature = "forms")]
 pub mod commands;
+#[cfg(feature = "controls")]
+pub mod controls;
 
 #[path = "shell_bridge.rs"]
 #[doc(hidden)]

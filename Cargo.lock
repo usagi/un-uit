@@ -1794,7 +1794,7 @@ checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unuit"
-version = "2.0.0"
+version = "2.1.0"
 
 [[package]]
 name = "unuit-canvas"
@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "unuit-ui"
-version = "4.1.0"
+version = "4.2.0"
 dependencies = [
  "arboard",
  "toml",

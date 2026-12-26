@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "controls")]
+pub mod controls;
 #[cfg(feature = "input")]
 pub mod input;
 #[cfg(feature = "layout")]
