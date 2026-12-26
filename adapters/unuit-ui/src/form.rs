@@ -169,6 +169,7 @@ impl<K> Control<K> {
 /// Only Forward is eligible for application shortcuts. Submit is a field
 /// event, never an implicit activation of a button or selected list item.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[non_exhaustive]
 pub enum Outcome<K> {
 	Consumed,
 	Forward,
@@ -177,6 +178,12 @@ pub enum Outcome<K> {
 	Submit(K),
 	Activate(K),
 	Toggled(K, bool),
+	/// The chosen row of a list was double-clicked, or Enter was pressed on it.
+	/// Choosing another row by a click or Enter is `Changed(list)` first.
+	Decided {
+		list: K,
+		row: K,
+	},
 }
 impl<K> Outcome<K> {
 	fn edit(id: K, r: Reply) -> Self {
@@ -238,6 +245,9 @@ pub struct Form<K> {
 	panel: Option<Box<render::Panel<K>>>,
 	#[cfg(feature = "data")]
 	reveal_row: Option<(K, K)>,
+	/// The last clicked row, to notice a double click.
+	#[cfg(feature = "forms")]
+	clicked: Option<(K, K, std::time::Instant)>,
 	focus: Option<K>,
 	active: bool,
 	epoch: u64,
@@ -267,6 +277,8 @@ impl<K: Copy + Eq> Form<K> {
 			panel: None,
 			#[cfg(feature = "data")]
 			reveal_row: None,
+			#[cfg(feature = "forms")]
+			clicked: None,
 			focus: None,
 			active: true,
 			epoch: 0,
@@ -412,6 +424,10 @@ impl<K: Copy + Eq> Form<K> {
 		self.suspend();
 	}
 	fn suspend(&mut self) {
+		#[cfg(feature = "forms")]
+		{
+			self.clicked = None;
+		}
 		#[cfg(feature = "routing")]
 		self.hover_help(None);
 		#[cfg(feature = "routing")]

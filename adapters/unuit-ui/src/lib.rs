@@ -11,7 +11,7 @@
 //! For standalone CPU rendering without widgets, use `unuit-canvas`.
 //! For native desktop windows and multi-pane shells, use `unuit-shell`.
 //!
-//! Upgrading from `2.x`? See the [3.0 migration guide](https://github.com/usagi/un-uit/blob/main/MIGRATION-3.0.md).
+//! Upgrading from `3.x`? See the [4.0 migration guide](https://github.com/usagi/un-uit/blob/main/MIGRATION-4.0.md).
 //!
 //! ## Choose features by task
 //!

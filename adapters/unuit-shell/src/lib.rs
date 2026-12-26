@@ -1,6 +1,6 @@
-//! Single native CPU windowing host for UN-UIT 3.0.
+//! Single native CPU windowing host for UN-UIT 4.0.
 //!
-//! Upgrading from `2.x`? See the [3.0 migration guide](https://github.com/usagi/un-uit/blob/main/MIGRATION-3.0.md).
+//! Upgrading from `3.x`? See the [4.0 migration guide](https://github.com/usagi/un-uit/blob/main/MIGRATION-4.0.md).
 //!
 //! Provides event-driven single-window hosting (`run`, `run_system`,
 //! `run_dialogs`, `Options`, `Wake` with `bring_to_front` and `set_hide_on_blur`,
@@ -33,7 +33,7 @@ mod native;
 pub use native::run_system;
 #[cfg(feature = "desktop")]
 pub use native::shell;
-pub use native::{Event, Finished, Host, Options, Response, Result, Wake, WindowPlacement, run, run_dialogs};
+pub use native::{Event, Finished, Host, Options, Response, Result, Wake, WindowExtension, WindowPlacement, WindowSide, run, run_dialogs};
 
 #[cfg(feature = "desktop")]
 pub mod app;

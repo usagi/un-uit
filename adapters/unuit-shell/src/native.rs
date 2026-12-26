@@ -26,8 +26,10 @@ use winit::{
 	keyboard::ModifiersState,
 	window::{Window, WindowAttributes, WindowId},
 };
+mod extension;
 #[cfg(feature = "desktop")]
 pub mod shell;
+pub use extension::{WindowExtension, WindowSide};
 #[cfg(feature = "desktop")]
 type PaintSide<'a, K> = dyn Fn(&Form<K>, Bounds, &mut Canvas<'_>) -> Result<()> + 'a;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -109,14 +111,11 @@ impl PlacementTracker {
 			scale_factor,
 		});
 	}
-	fn record_window(&mut self, window: &Window) {
-		let size = window.inner_size();
-		self.record(
-			window.is_minimized(),
-			window.outer_position().ok().map(|p| (p.x, p.y)),
-			(size.width, size.height),
-			window.scale_factor(),
-		);
+	/// A window that opens anew is not extended, so leave the extension out.
+	fn record_window(&mut self, window: &Window, extension: &WindowExtension) {
+		let (scale, position) = (window.scale_factor(), window.outer_position().ok().map(|p| (p.x, p.y)));
+		let (position, size) = extension.without(position, window.inner_size().into(), scale);
+		self.record(window.is_minimized(), position, size, scale);
 	}
 	fn emit_once(&mut self, hook: &mut Option<PlacementHook>) -> Option<WindowPlacement> {
 		let placement = self.last;
@@ -202,6 +201,7 @@ pub struct Options<K> {
 	pub style: PanelStyle<K>,
 	placement_exit: Option<PlacementHook>,
 	hide_on_blur: bool,
+	extension: WindowExtension,
 	window_created: Option<WindowCreatedHook>,
 	visibility_changed: Option<VisibilityHook>,
 }
@@ -216,6 +216,7 @@ impl<K> Options<K> {
 			style: PanelStyle::default(),
 			placement_exit: None,
 			hide_on_blur: false,
+			extension: WindowExtension::default(),
 			window_created: None,
 			visibility_changed: None,
 		}
@@ -235,6 +236,11 @@ impl<K> Options<K> {
 	/// `show_at()` while keeping the event loop resident.
 	pub fn hide_on_blur(mut self, enabled: bool) -> Self {
 		self.hide_on_blur = enabled;
+		self
+	}
+	/// Let the application widen this window to the left or right while it is open.
+	pub fn extension(mut self, extension: WindowExtension) -> Self {
+		self.extension = extension;
 		self
 	}
 	/// Register a callback invoked immediately after the native window is created
@@ -572,7 +578,10 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		}
 		if let Some(sz) = self.last_logical_size {
 			attr = attr.with_inner_size(sz);
-		} else if attr.inner_size.is_none() {
+		} else {
+			self.options.extension.reset();
+		}
+		if attr.inner_size.is_none() {
 			attr = attr.with_inner_size(initial)
 		}
 		let window = Rc::new(events.create_window(attr)?);
@@ -587,7 +596,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		self.occluded = false;
 		self.dirty = true;
 		self.placement.reset_emission();
-		self.placement.record_window(&window);
+		self.placement.record_window(&window, &self.options.extension);
 		if self.shown {
 			window.request_redraw();
 		}
@@ -607,7 +616,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		}
 		self.dirty = true;
 		if let Some(out) = &self.output {
-			self.placement.record_window(&out.window);
+			self.placement.record_window(&out.window, &self.options.extension);
 			let size = out.window.inner_size();
 			if size.width > 0 && size.height > 0 {
 				self.last_logical_size = Some(size.to_logical::<f64>(out.window.scale_factor()));
@@ -629,7 +638,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 	}
 	fn finish_placement(&mut self) {
 		if let Some(out) = &self.output {
-			self.placement.record_window(&out.window);
+			self.placement.record_window(&out.window, &self.options.extension);
 		}
 		self.finished.placement = self.placement.emit_once(&mut self.placement_exit);
 	}
@@ -637,7 +646,8 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		let refresh = matches!(message, Event::Refresh);
 		let previous = self.router.revision();
 		let result = (self.hook)(self.form, self.router, message);
-		let redraw = redraw || previous != self.router.revision();
+		let extended = self.output.as_ref().is_some_and(|out| self.options.extension.sync(&out.window));
+		let redraw = redraw || extended || previous != self.router.revision();
 		if refresh && matches!(result, Response::Redraw) {
 			self.router.router.invalidate();
 		}
@@ -685,7 +695,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 			return Ok(());
 		}
 		if matches!(event, Moved(_) | Resized(_) | ScaleFactorChanged { .. }) {
-			self.placement.record_window(window);
+			self.placement.record_window(window, &self.options.extension);
 		}
 		if let Occluded(hidden) = event {
 			self.occluded = hidden;

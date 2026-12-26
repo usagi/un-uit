@@ -1455,6 +1455,63 @@ mod standard_render {
 			.unwrap();
 		assert_eq!(f.marked(1).unwrap(), [7]);
 	}
+	#[test]
+	fn a_list_tells_choosing_from_deciding() {
+		let mut f = Form::new([
+			Control::list(
+				1,
+				[(10, "A"), (11, "B"), (12, "C")].map(|(id, label)| Choice::new(id, label)),
+				Some(10),
+				3,
+			)
+			.unwrap(),
+			Control::text(2, Field::default()),
+		])
+		.unwrap();
+		let hit = |row| Hit { id: 1, item: Some(row) };
+		let decided = |row| Outcome::Decided { list: 1, row };
+		assert_eq!(f.click(hit(11)), Outcome::Changed(1));
+		assert_eq!(f.click(hit(11)), decided(11));
+		assert_eq!(f.click(hit(11)), Outcome::Consumed, "a third click starts over");
+		// Two clicks on different rows, or with another control between, decide nothing.
+		assert_eq!(f.click(hit(12)), Outcome::Changed(1));
+		f.focus_on(2);
+		assert_eq!(f.click(hit(12)), Outcome::Consumed);
+
+		assert_eq!(f.key(Key::Enter, false, false), decided(12));
+		assert_eq!(f.key(Key::Enter, false, true), Outcome::Consumed, "a held key must not repeat it");
+		assert_eq!(f.key(Key::Space, false, false), Outcome::Consumed);
+		f.key(Key::Up, false, false);
+		assert_eq!(f.key(Key::Enter, false, false), Outcome::Changed(1));
+		assert_eq!(f.key(Key::Enter, false, false), decided(11));
+	}
+	#[cfg(feature = "data")]
+	#[test]
+	fn deciding_in_a_grid_keeps_the_marked_rows_and_leaves_cells_alone() {
+		let mut f = Form::new([Control::grid(
+			1,
+			[Column::new("Name", 180.), Column::new("Open", 100.).button()],
+			(0..4).map(|i| Record::new(i, ["same", "run"])),
+			Some(0),
+			4,
+			GridOptions {
+				multiple: true,
+				..GridOptions::default()
+			},
+		)
+		.unwrap()])
+		.unwrap();
+		f.focus_on(1);
+		assert_eq!(f.key(Key::Enter, false, false), Outcome::Decided { list: 1, row: 0 });
+		f.select_row(1, 2, true, false);
+		assert_eq!(f.key(Key::Enter, false, false), Outcome::Decided { list: 1, row: 2 });
+		assert_eq!(f.marked(1).unwrap(), [0, 2]);
+		f.key(Key::Move(Motion::Right), false, false);
+		assert_eq!(f.key(Key::Enter, false, false), Outcome::Activate(1));
+		let hit = Hit { id: 1, item: Some(3) };
+		assert_eq!(f.click(hit), Outcome::Changed(1));
+		assert_eq!(f.click(hit), Outcome::Decided { list: 1, row: 3 });
+	}
 	#[cfg(feature = "data")]
 	#[test]
 	fn hidden_grid_action_and_manual_list() {

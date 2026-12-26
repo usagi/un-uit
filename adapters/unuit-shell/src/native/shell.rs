@@ -612,6 +612,7 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 	}
 	fn arrange(&mut self, s: &S) -> Result<()> {
 		let Some(o) = &self.present.output else { return Ok(()) };
+		self.options.extension.sync(&o.window);
 		let Some(comp) = &self.pages[self.index()].composition else {
 			return Ok(());
 		};
@@ -1855,6 +1856,13 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 	fn about_to_wait(&mut self, e: &ActiveEventLoop) {
 		let mut next = None;
 		for w in &mut self.desktop.windows {
+			// An effect other than Changed does not arrange the page.
+			if w.present.output.as_ref().is_some_and(|o| w.options.extension.sync(&o.window)) {
+				w.redraw();
+				if let Err(err) = w.arrange(&self.desktop.model) {
+					return self.fail(e, err);
+				}
+			}
 			if !w.visible || !w.present.shown || w.present.occluded {
 				continue;
 			}

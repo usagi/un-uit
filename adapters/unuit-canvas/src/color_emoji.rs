@@ -1,18 +1,23 @@
 //! Cross-platform color emoji support for `Canvas` (feature: `color-emoji`).
 //!
 //! - **Vector (`COLR` v0 + `CPAL` v0)**: pure safe Rust parser for Windows `seguiemj.ttf`
-//!   and any other `COLR` v0 font, rasterized through `ab_glyph` outlines.
-//! - **Bitmap (`CBDT`/`CBLC` PNG & `sbix` PNG)**: uses `ttf-parser` + `png` for Linux
+//!   and any other `COLR` v0 font, rasterized through its glyph outlines.
+//! - **Bitmap (`CBDT`/`CBLC` PNG & `sbix` PNG)**: uses `read-fonts` + `png` for Linux
 //!   `NotoColorEmoji.ttf` and macOS `Apple Color Emoji`, with a bounded decode cache.
 //! - **Ligatures (`GSUB` LookupType 4)**: resolves multi-codepoint emoji clusters such as
 //!   country flags (regional indicator pairs), subdivision tag flags, ZWJ flags, and other
-//!   color emoji ligatures via `ttf-parser` (`opentype-layout`).
+//!   color emoji ligatures via `read-fonts`.
+use read_fonts::{
+	TableProvider,
+	model::{Font, glyph::bitmap::Pixels},
+	tables::gsub::{LigatureSubst, SubstitutionSubtables},
+	types::GlyphId,
+};
 use std::{
 	collections::{HashMap, VecDeque},
 	io::Cursor,
 	sync::Arc,
 };
-use ttf_parser::{Face, GlyphId, RasterImageFormat, gsub::SubstitutionSubtable, opentype_layout::Coverage};
 
 const MAX_BITMAP_DIM: usize = 1024;
 const BITMAP_CACHE_CAP: usize = 64;
@@ -72,51 +77,26 @@ impl LigatureTable {
 		Self { map: HashMap::new() }
 	}
 
-	pub(crate) fn parse(data: &[u8], index: u32) -> Self {
-		let Ok(face) = Face::parse(data, index) else {
-			return Self::empty();
-		};
-		let Some(gsub) = face.tables().gsub else {
-			return Self::empty();
-		};
+	pub(crate) fn parse(font: &Font) -> Self {
 		let mut map = HashMap::new();
-		for lookup in gsub.lookups {
-			for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
-				let SubstitutionSubtable::Ligature(lig_sub) = subtable else {
-					continue;
-				};
-				let mut insert_for = |first_gid: u16, cov_idx: u16| {
-					let Some(set) = lig_sub.ligature_sets.get(cov_idx) else {
-						return;
-					};
-					for lig in set {
-						if lig.components.is_empty() || lig.glyph.0 == 0 {
+		let lookups = font.tables().gsub().and_then(|t| t.lookup_list());
+		for lookup in lookups.iter().flat_map(|l| l.lookups().iter()).flatten() {
+			let Ok(SubstitutionSubtables::Ligature(subtables)) = lookup.subtables() else {
+				continue;
+			};
+			for subtable in subtables.iter().flatten() {
+				// Format 2 exists for fonts above 65535 glyphs.
+				let LigatureSubst::Format1(table) = subtable else { continue };
+				let Ok(coverage) = table.coverage() else { continue };
+				for (first, set) in coverage.iter().zip(table.ligature_sets().iter()) {
+					for lig in set.iter().flat_map(|s| s.ligatures().iter()).flatten() {
+						let parts = lig.component_glyph_ids();
+						let id = lig.ligature_glyph().to_u16();
+						if parts.is_empty() || id == 0 {
 							continue;
 						}
-						let mut key = Vec::with_capacity(1 + lig.components.len() as usize);
-						key.push(first_gid);
-						for comp in lig.components {
-							key.push(comp.0);
-						}
-						map.entry(key.into_boxed_slice()).or_insert(lig.glyph.0);
-					}
-				};
-				match lig_sub.coverage {
-					Coverage::Format1 { glyphs } => {
-						for (i, g) in glyphs.into_iter().enumerate() {
-							if let Ok(cov_idx) = u16::try_from(i) {
-								insert_for(g.0, cov_idx);
-							}
-						}
-					}
-					Coverage::Format2 { records } => {
-						for rec in records {
-							for gid in rec.start.0..=rec.end.0 {
-								if let Some(cov_idx) = rec.value.checked_add(gid - rec.start.0) {
-									insert_for(gid, cov_idx);
-								}
-							}
-						}
+						let key = std::iter::once(first.to_u32() as u16).chain(parts.iter().map(|g| g.get().to_u16()));
+						map.entry(key.collect()).or_insert(id);
 					}
 				}
 			}
@@ -300,13 +280,16 @@ impl ColrTable {
 			palette.push((rgb, chunk[3]));
 		}
 
-		let ligatures = LigatureTable::parse(data, index);
 		Some(Self {
 			bases,
 			layers,
 			palette,
-			ligatures,
+			ligatures: LigatureTable::empty(),
 		})
+	}
+
+	pub(crate) fn read_ligatures(&mut self, font: &Font) {
+		self.ligatures = LigatureTable::parse(font);
 	}
 
 	pub(crate) fn has_ligatures(&self) -> bool {
@@ -349,9 +332,7 @@ pub(crate) struct DecodedBitmap {
 
 /// Embedded PNG bitmap emoji font (`CBDT`/`CBLC` on Linux, `sbix` on macOS).
 pub(crate) struct BitmapEmojiFace {
-	data: Arc<[u8]>,
-	index: u32,
-	units_per_em: f32,
+	font: Font,
 	ligatures: LigatureTable,
 	cache: VecDeque<(u16, u16, Arc<DecodedBitmap>)>,
 }
@@ -359,27 +340,20 @@ pub(crate) struct BitmapEmojiFace {
 impl BitmapEmojiFace {
 	/// Return true if the font at `(data, index)` contains a `CBDT` or `sbix` color bitmap table.
 	pub(crate) fn has_bitmap_table(data: &[u8], index: u32) -> bool {
-		Face::parse(data, index).is_ok_and(|face| face.tables().cbdt.is_some() || face.tables().sbix.is_some())
+		sfnt_offset(data, index).is_some_and(|at| find_table(data, at, b"CBDT").or_else(|| find_table(data, at, b"sbix")).is_some())
 	}
 
 	pub(crate) fn parse(data: Vec<u8>, index: u32) -> Option<Self> {
-		let upem = {
-			let face = Face::parse(&data, index).ok()?;
-			if face.tables().cbdt.is_none() && face.tables().sbix.is_none() {
-				return None;
-			}
-			let upem = face.units_per_em() as f32;
-			if !upem.is_finite() || upem <= 0. {
-				return None;
-			}
-			upem
-		};
-		let ligatures = LigatureTable::parse(&data, index);
+		if !Self::has_bitmap_table(&data, index) {
+			return None;
+		}
+		let font = Font::new(data, index)?;
+		if font.metrics().raw_units_per_em == 0 {
+			return None;
+		}
 		Some(Self {
-			data: Arc::from(data),
-			index,
-			units_per_em: upem,
-			ligatures,
+			ligatures: LigatureTable::parse(&font),
+			font,
 			cache: VecDeque::new(),
 		})
 	}
@@ -388,54 +362,44 @@ impl BitmapEmojiFace {
 		!self.ligatures.is_empty()
 	}
 
-	pub(crate) fn resolve_ligature(&self, cluster: &str) -> Option<u16> {
-		if self.ligatures.is_empty() {
-			return None;
+	/// PNG data and pixels per em of the strike that fits `ppem`, or the largest one.
+	fn png(&self, id: u16, ppem: Option<f32>) -> Option<(&[u8], u16)> {
+		let bitmap = self.font.bitmap_strikes().select_bitmap(GlyphId::from(id), ppem)?;
+		match bitmap.pixels() {
+			Pixels::Png(data) => Some((data, bitmap.ppem())),
+			_ => None,
 		}
-		let face = Face::parse(&self.data, self.index).ok()?;
-		let lig_gid = resolve_ligature_with(&self.ligatures, cluster, |ch| face.glyph_index(ch).map(|g| g.0).filter(|&g| g != 0))?;
-		let img = face.glyph_raster_image(GlyphId(lig_gid), u16::MAX)?;
-		(img.format == RasterImageFormat::PNG).then_some(lig_gid)
+	}
+
+	fn map(&self, ch: char) -> Option<u16> {
+		self.font.charmap().map_unicode(ch).and_then(|g| u16::try_from(g.to_u32()).ok())
+	}
+
+	pub(crate) fn resolve_ligature(&self, cluster: &str) -> Option<u16> {
+		let id = resolve_ligature_with(&self.ligatures, cluster, |ch| self.map(ch))?;
+		self.png(id, None).map(|_| id)
 	}
 
 	pub(crate) fn glyph_id(&self, ch: char) -> Option<u16> {
-		let face = Face::parse(&self.data, self.index).ok()?;
-		let gid = face.glyph_index(ch)?;
-		if gid.0 == 0 {
-			return None;
-		}
-		let img = face.glyph_raster_image(gid, u16::MAX)?;
-		(img.format == RasterImageFormat::PNG).then_some(gid.0)
+		self.map(ch).filter(|&id| self.png(id, None).is_some())
 	}
 
 	pub(crate) fn advance(&self, gid: u16, size: f32) -> f32 {
-		let adv = Face::parse(&self.data, self.index)
-			.ok()
-			.and_then(|face| face.glyph_hor_advance(GlyphId(gid)))
-			.filter(|&a| a > 0);
-		match adv {
-			Some(a) => a as f32 * size / self.units_per_em,
-			None => size,
-		}
+		let a = self.font.glyph_metrics().h_advance(GlyphId::from(gid));
+		if a > 0. { a * size / self.font.units_per_em() as f32 } else { size }
 	}
 
 	pub(crate) fn decode(&mut self, gid: u16, target_px: f32) -> Option<Arc<DecodedBitmap>> {
-		let ppem = target_px.round().clamp(1., u16::MAX as f32) as u16;
-		let (strike_ppem, bmp) = {
-			let face = Face::parse(&self.data, self.index).ok()?;
-			let img = face.glyph_raster_image(GlyphId(gid), ppem)?;
-			if img.format != RasterImageFormat::PNG {
-				return None;
-			}
-			if let Some((_, _, cached)) = self.cache.iter().find(|(g, p, _)| *g == gid && *p == img.pixels_per_em) {
-				return Some(cached.clone());
-			}
-			(img.pixels_per_em, Arc::new(decode_png_rgba(img.data)?))
-		};
+		let ppem = target_px.round().clamp(1., u16::MAX as f32);
+		let (data, strike) = self.png(gid, Some(ppem))?;
+		if let Some((_, _, cached)) = self.cache.iter().find(|(g, p, _)| *g == gid && *p == strike) {
+			return Some(cached.clone());
+		}
+		let bmp = Arc::new(decode_png_rgba(data)?);
 		if self.cache.len() >= BITMAP_CACHE_CAP {
 			self.cache.pop_front();
 		}
-		self.cache.push_back((gid, strike_ppem, bmp.clone()));
+		self.cache.push_back((gid, strike, bmp.clone()));
 		Some(bmp)
 	}
 }
@@ -932,7 +896,8 @@ mod tests {
 			(b"hhea", hhea),
 			(b"maxp", maxp),
 		]);
-		let table = ColrTable::parse(&sfnt, 0).expect("valid COLR/CPAL/GSUB");
+		let mut table = ColrTable::parse(&sfnt, 0).expect("valid COLR/CPAL");
+		table.read_ligatures(&Font::new(sfnt, 0).expect("readable font"));
 		let glyph_of = |c: char| match c {
 			'🇯' => Some(10),
 			'🇵' => Some(11),

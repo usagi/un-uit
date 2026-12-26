@@ -1,6 +1,6 @@
 [package]
 name = "unuit-canvas"
-version = "2.3.2"
+version = "3.0.0"
 rust-version = "1.100.0"
 edition = "2024"
 license = "MIT"
@@ -11,16 +11,16 @@ description = "Pure-Rust CPU 2D canvas, font management, expressive primitives, 
 default = []
 system-fonts = []
 expressive = []
-color-emoji = ["dep:ttf-parser", "dep:png"]
-shaping = ["dep:rustybuzz", "dep:unicode-segmentation"]
+color-emoji = ["dep:png"]
+shaping = ["dep:harfrust", "dep:unicode-segmentation"]
 
 [dependencies]
 unuit = { version = "2.0.0", path = "../..", default-features = false, features = ["layout"] }
-unuit-line = { version = "2.0.0", path = "../unuit-line", default-features = false, features = ["wrap"] }
-ab_glyph = "0.2.33"
-ttf-parser = { version = "0.25.1", optional = true, default-features = false, features = ["std", "opentype-layout"] }
+unuit-line = { version = "2.1.0", path = "../unuit-line", default-features = false, features = ["wrap"] }
+ab_glyph_rasterizer = "0.1.10"
+read-fonts = "0.47"
 png = { version = "0.18", optional = true, default-features = false }
-rustybuzz = { version = "0.20.1", optional = true }
+harfrust = { version = "0.16", optional = true }
 unicode-segmentation = { version = "1.14", optional = true }
 
 [lints]

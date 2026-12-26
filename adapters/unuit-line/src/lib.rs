@@ -225,4 +225,30 @@ impl Plan {
 			ends,
 		})
 	}
+	/// Wrap like [`Mode::Wrap`], but keep at most `lines` lines. When text is left over,
+	/// the last line ends in an ellipsis. [`Plan::elided`] tells whether that happened.
+	#[cfg(feature = "wrap")]
+	pub fn wrapped(source: &str, width: f32, lines: usize, mut advance: impl FnMut(&str) -> f32) -> Result<Self, Error> {
+		if lines == 0 {
+			return Err(Error::InvalidMetric);
+		}
+		let full = Self::new(source, Mode::Wrap(width), &mut advance)?;
+		if full.ends.len() <= lines {
+			return Ok(full);
+		}
+		let kept = lines - 1;
+		let start = full.lines().nth(kept).map_or(0, |l| l.bytes().start);
+		let rest = Self::new(&source[start..], Mode::End(width), &mut advance)?;
+		let text = format!("{}{}", &source[..start], rest.display());
+		let stops = measure(&text, &mut advance)?;
+		let mut ends = full.ends;
+		ends.truncate(kept);
+		ends.push(stops.len() - 1);
+		Ok(Self {
+			source: full.source,
+			short: rest.elided().then_some(text),
+			stops,
+			ends,
+		})
+	}
 }

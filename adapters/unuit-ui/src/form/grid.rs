@@ -619,7 +619,16 @@ impl<K: Copy + Eq> Form<K> {
 				_ => {}
 			}
 		}
-		self.select_row(id, c.row, ctrl, shift)
+		if ctrl || shift {
+			self.clicked = None;
+			return self.select_row(id, c.row, ctrl, shift);
+		}
+		// Keep every marked row, so that a decision can apply to all of them.
+		if enter && self.selected(id) == Some(c.row) {
+			return Outcome::Decided { list: id, row: c.row };
+		}
+		let out = self.select_row(id, c.row, false, false);
+		if enter { out } else { self.decide(id, c.row, out) }
 	}
 	#[cfg(feature = "routing")]
 	pub(crate) fn grid_shortcut(

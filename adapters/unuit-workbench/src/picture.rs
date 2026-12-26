@@ -1,6 +1,5 @@
 //! Vector `Picture` rasterizer extension for [`unuit_canvas::Canvas`].
 use crate::flow_codegen::{Draw, Picture, SampleInk};
-use ab_glyph::{Font, ScaleFont, point};
 use unuit::Bounds;
 use unuit_canvas::{Canvas, Error, Mode, Prepared, Surface, blend_rgb};
 
@@ -10,51 +9,6 @@ fn curve([a, b, c, d]: [[f32; 2]; 4]) -> [[f32; 2]; 33] {
 		let s = 1. - t;
 		std::array::from_fn(|j| s * s * s * a[j] + 3. * s * s * t * b[j] + 3. * s * t * t * c[j] + t * t * t * d[j])
 	})
-}
-
-fn rotate(
-	glyph: ab_glyph::Glyph,
-	mut outline: ab_glyph::Outline,
-	scale: ab_glyph::PxScaleFactor,
-	cos: f32,
-	sin: f32,
-) -> Option<ab_glyph::OutlinedGlyph> {
-	use ab_glyph::{OutlineCurve::*, OutlinedGlyph, Rect};
-	let mut bounds = Rect {
-		min: point(f32::INFINITY, f32::NEG_INFINITY),
-		max: point(f32::NEG_INFINITY, f32::INFINITY),
-	};
-	let mut turn = |p: &mut ab_glyph::Point| {
-		*p = point(p.x * cos + p.y * sin, p.y * cos - p.x * sin);
-		bounds.min.x = bounds.min.x.min(p.x);
-		bounds.max.x = bounds.max.x.max(p.x);
-		bounds.min.y = bounds.min.y.max(p.y);
-		bounds.max.y = bounds.max.y.min(p.y);
-	};
-	for c in &mut outline.curves {
-		match c {
-			Line(a, b) => {
-				turn(a);
-				turn(b)
-			}
-			Quad(a, b, c) => {
-				turn(a);
-				turn(b);
-				turn(c)
-			}
-			Cubic(a, b, c, d) => {
-				turn(a);
-				turn(b);
-				turn(c);
-				turn(d)
-			}
-		}
-	}
-	if outline.curves.is_empty() {
-		return None;
-	}
-	outline.bounds = bounds;
-	Some(OutlinedGlyph::new(glyph, outline, scale))
 }
 
 /// Extension trait adding `flow_codegen::Picture` drawing onto [`Canvas`].
@@ -123,10 +77,7 @@ fn draw_curve_text(c: &mut Canvas<'_>, path: &[[f32; 2]; 33], text: &str, size: 
 	for (range, offset) in line.cells() {
 		let mut at = offset;
 		for ch in run.plan().display()[range].chars() {
-			let fonts = c.fonts();
-			let face = fonts.scaled_face_for(ch, size * z);
-			let mut glyph = face.scaled_glyph(ch);
-			let advance = fonts.char_advance(ch, size * z, face.h_advance(glyph.id)) / z;
+			let advance = c.fonts().char_advance(ch, size * z) / z;
 			let center = at + advance * 0.5;
 			at += advance;
 			let i = distance.partition_point(|&d| d <= center);
@@ -136,14 +87,8 @@ fn draw_curve_text(c: &mut Canvas<'_>, path: &[[f32; 2]; 33], text: &str, size: 
 			let len = distance[i] - distance[i - 1];
 			let [x, y] = path[i - 1];
 			let (cos, sin) = ((path[i][0] - x) / len, (path[i][1] - y) / len);
-			glyph.position = point(
-				(x + (at - advance - distance[i - 1]) * cos) * z,
-				(y + (at - advance - distance[i - 1]) * sin) * z,
-			);
-			let Some(outline) = face.font.outline(glyph.id) else { continue };
-			if let Some(out) = rotate(glyph, outline, face.scale_factor(), cos, sin) {
-				c.blend_outlined(out, ink)
-			}
+			let along = at - advance - distance[i - 1];
+			c.turned_char(ch, size * z, [(x + along * cos) * z, (y + along * sin) * z], [cos, sin], ink);
 		}
 	}
 	Ok(())

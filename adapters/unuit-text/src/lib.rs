@@ -415,7 +415,7 @@ impl TextEngine {
 		text.set_metrics(Metrics::new(size * z, lh));
 		text.set_wrap(if wrap.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
 		text.set_size(wrap.map(|w| w * z), None);
-		text.set_text(s, &attrs, Shaping::Advanced);
+		text.set_text(s, &attrs, Shaping::Advanced, None);
 		text.shape_until_scroll(true);
 		self.measured()
 	}
@@ -544,9 +544,17 @@ impl TextEngine {
 	/// RGBA. The host clips and blends the pixels, including negative bearings.
 	pub fn text_pixels(&mut self, plan: &TextPlan, color: u32, mut emit: impl FnMut(i32, i32, [u8; 4])) -> Result<(), TextError> {
 		self.validate(plan)?;
-		plan.buffer.draw(&mut self.fonts, &mut self.cache, rgb(color), |x, y, _, _, ink| {
-			emit(x, y, [ink.r(), ink.g(), ink.b(), ink.a()])
-		});
+		for run in plan.buffer.layout_runs() {
+			for g in run.glyphs {
+				let p = g.physical((0., run.line_y), 1.);
+				self.cache.with_pixels(
+					&mut self.fonts,
+					p.cache_key,
+					g.color_opt.unwrap_or_else(|| rgb(color)),
+					|dx, dy, ink| emit(p.x + dx, p.y + dy, [ink.r(), ink.g(), ink.b(), ink.a()]),
+				);
+			}
+		}
 		Ok(())
 	}
 	/// Same physical RGBA convention as text_pixels, with origin at the first selected row.

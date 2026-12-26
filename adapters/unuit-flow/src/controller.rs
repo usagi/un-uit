@@ -1,7 +1,7 @@
 //! Interaction state machine for panning, zooming, selection, dragging, and wiring.
 
 use crate::model::{FlowGroup, FlowNode, FlowScene, NodeButtonKind, PortSide, Viewport, estimate_node_size, port_world_pos};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 use unuit::{Bounds, area};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,16 +45,51 @@ pub struct PendingWire {
 	pub deny_reason: Option<String>,
 }
 
+/// A tool of the strip at the bottom left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HudTool {
+	ZoomOut,
+	ZoomIn,
+	Fit,
+	AutoLayout,
+	Snap,
+	Route,
+	Minimap,
+}
+impl HudTool {
+	/// Every tool from left to right, with its width and its built-in label.
+	const STRIP: [(Self, f32, &'static str); 7] = [
+		(Self::ZoomOut, 28.0, "-"),
+		(Self::ZoomIn, 28.0, "+"),
+		(Self::Fit, 42.0, "Fit"),
+		(Self::AutoLayout, 60.0, "Layout"),
+		(Self::Snap, 48.0, "Snap"),
+		(Self::Route, 52.0, "Route"),
+		(Self::Minimap, 44.0, "Map"),
+	];
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HudButton<'a> {
+	pub tool: HudTool,
+	pub bounds: Bounds,
+	pub label: &'a str,
+	/// Whether a switch, such as snapping, is on.
+	pub on: bool,
+}
+
+/// What the user did. Apply the `Commit…` and editing commands to the document.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum FlowCommand {
 	SelectNodes(Vec<String>),
 	SelectGroup(Option<String>),
 	SelectEdges(Vec<String>),
 	CommitNodeMoves(Vec<(String, [f32; 2])>),
+	/// A group was dragged. `moves` holds the new position of each of its nodes.
 	CommitGroupMove {
 		group_id: String,
-		dx: f32,
-		dy: f32,
+		moves: Vec<(String, [f32; 2])>,
 	},
 	Connect {
 		from_node: String,
@@ -115,10 +150,14 @@ enum DragState {
 
 pub struct FlowController {
 	pub viewport: Viewport,
-	pub selected_nodes: Vec<String>,
-	pub selected_group: Option<String>,
-	pub selected_edges: Vec<String>,
+	selected_nodes: Vec<String>,
+	selected_group: Option<String>,
+	selected_edges: Vec<String>,
 	pub minimap_visible: bool,
+	/// Draw the tool strip and let it take clicks. Turn it off to build your own from
+	/// [`FlowController::use_tool`].
+	pub hud_visible: bool,
+	hud_labels: [Cow<'static, str>; 7],
 	pub grid_snap: f32,
 	pub wire_routing: WireRouting,
 	pub anim_phase: f32,
@@ -135,6 +174,8 @@ impl Default for FlowController {
 			selected_group: None,
 			selected_edges: Vec::new(),
 			minimap_visible: true,
+			hud_visible: true,
+			hud_labels: HudTool::STRIP.map(|(_, _, label)| label.into()),
 			grid_snap: 20.0,
 			wire_routing: WireRouting::Bezier,
 			anim_phase: 0.0,
@@ -148,6 +189,66 @@ impl Default for FlowController {
 impl FlowController {
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	pub fn selected_nodes(&self) -> &[String] {
+		&self.selected_nodes
+	}
+	pub fn selected_edges(&self) -> &[String] {
+		&self.selected_edges
+	}
+	pub fn selected_group(&self) -> Option<&str> {
+		self.selected_group.as_deref()
+	}
+	/// Select exactly these nodes, and no edge or group.
+	pub fn select_nodes<S: Into<String>>(&mut self, ids: impl IntoIterator<Item = S>) {
+		self.clear_selection();
+		self.selected_nodes.extend(ids.into_iter().map(Into::into));
+	}
+	/// Select exactly these edges, and no node or group.
+	pub fn select_edges<S: Into<String>>(&mut self, ids: impl IntoIterator<Item = S>) {
+		self.clear_selection();
+		self.selected_edges.extend(ids.into_iter().map(Into::into));
+	}
+	/// Select this group alone.
+	pub fn select_group(&mut self, id: impl Into<String>) {
+		self.clear_selection();
+		self.selected_group = Some(id.into());
+	}
+	pub fn clear_selection(&mut self) {
+		self.selected_nodes.clear();
+		self.selected_edges.clear();
+		self.selected_group = None;
+	}
+	/// Drop selected items that `scene` no longer holds. Call after the document changed.
+	pub fn prune_selection(&mut self, scene: &FlowScene) {
+		self.selected_nodes.retain(|id| scene.node(id).is_some());
+		self.selected_edges.retain(|id| scene.edges.iter().any(|e| &e.id == id));
+		self.selected_group.take_if(|id| !scene.groups.iter().any(|g| &g.id == id));
+	}
+
+	/// Replace the label of a tool, for example with a translation. The widths stay.
+	pub fn set_hud_label(&mut self, tool: HudTool, label: impl Into<Cow<'static, str>>) {
+		if let Some(i) = HudTool::STRIP.iter().position(|(t, ..)| *t == tool) {
+			self.hud_labels[i] = label.into();
+		}
+	}
+	/// Do what a tool does. Also for menus, keys and buttons outside the graph.
+	pub fn use_tool(&mut self, tool: HudTool, canvas_rect: Bounds, scene: &FlowScene) -> Option<FlowCommand> {
+		let center = canvas_rect.center().into();
+		match tool {
+			HudTool::ZoomOut => self.viewport.zoom_at(canvas_rect, center, 1.0 / 1.2),
+			HudTool::ZoomIn => self.viewport.zoom_at(canvas_rect, center, 1.2),
+			HudTool::Fit => {
+				self.fit_scene(canvas_rect, scene);
+				return Some(FlowCommand::FitView);
+			}
+			HudTool::AutoLayout => return Some(FlowCommand::AutoLayout),
+			HudTool::Snap => self.toggle_grid_snap(),
+			HudTool::Route => self.toggle_wire_routing(),
+			HudTool::Minimap => self.minimap_visible = !self.minimap_visible,
+		}
+		None
 	}
 
 	pub fn toggle_grid_snap(&mut self) {
@@ -283,19 +384,32 @@ impl FlowController {
 		Some(area(canvas_rect.right() - w - 14.0, canvas_rect.bottom() - h - 14.0, w, h))
 	}
 
-	/// HUD buttons `[zoom_out, zoom_in, fit, auto_layout, snap, route, minimap]` at bottom-left.
-	pub fn hud_buttons(&self, canvas_rect: Bounds) -> [(Bounds, &'static str); 7] {
-		let x0 = canvas_rect.x + 14.0;
-		let y = canvas_rect.bottom() - 42.0;
-		[
-			(area(x0, y, 28.0, 28.0), "-"),
-			(area(x0 + 32.0, y, 28.0, 28.0), "+"),
-			(area(x0 + 68.0, y, 42.0, 28.0), "Fit"),
-			(area(x0 + 114.0, y, 60.0, 28.0), "Layout"),
-			(area(x0 + 178.0, y, 48.0, 28.0), "Snap"),
-			(area(x0 + 230.0, y, 52.0, 28.0), "Route"),
-			(area(x0 + 286.0, y, 44.0, 28.0), "Map"),
-		]
+	/// The tool strip at the bottom left, or nothing while [`Self::hud_visible`] is off.
+	pub fn hud_buttons(&self, canvas_rect: Bounds) -> Vec<HudButton<'_>> {
+		if !self.hud_visible {
+			return Vec::new();
+		}
+		let mut x = canvas_rect.x + 14.0;
+		HudTool::STRIP
+			.iter()
+			.zip(&self.hud_labels)
+			.map(|(&(tool, w, _), label)| {
+				let bounds = area(x, canvas_rect.bottom() - 42.0, w, 28.0);
+				// Zooming stands apart from the rest.
+				x += w + if tool == HudTool::ZoomIn { 8.0 } else { 4.0 };
+				HudButton {
+					tool,
+					bounds,
+					label,
+					on: match tool {
+						HudTool::Snap => self.grid_snap > 0.0,
+						HudTool::Route => self.wire_routing == WireRouting::Orthogonal,
+						HudTool::Minimap => self.minimap_visible,
+						_ => false,
+					},
+				}
+			})
+			.collect()
 	}
 
 	pub fn on_wheel(&mut self, canvas_rect: Bounds, screen_pt: [f32; 2], delta_y: f32) -> bool {
@@ -351,36 +465,9 @@ impl FlowController {
 		}
 
 		// 1. HUD buttons
-		let hud = self.hud_buttons(canvas_rect);
-		if hud[0].0.contains(screen_pt[0], screen_pt[1]) {
-			self.viewport
-				.zoom_at(canvas_rect, [canvas_rect.center().0, canvas_rect.center().1], 1.0 / 1.2);
-			return cmds;
-		}
-		if hud[1].0.contains(screen_pt[0], screen_pt[1]) {
-			self.viewport
-				.zoom_at(canvas_rect, [canvas_rect.center().0, canvas_rect.center().1], 1.2);
-			return cmds;
-		}
-		if hud[2].0.contains(screen_pt[0], screen_pt[1]) {
-			self.fit_scene(canvas_rect, scene);
-			cmds.push(FlowCommand::FitView);
-			return cmds;
-		}
-		if hud[3].0.contains(screen_pt[0], screen_pt[1]) {
-			cmds.push(FlowCommand::AutoLayout);
-			return cmds;
-		}
-		if hud[4].0.contains(screen_pt[0], screen_pt[1]) {
-			self.toggle_grid_snap();
-			return cmds;
-		}
-		if hud[5].0.contains(screen_pt[0], screen_pt[1]) {
-			self.toggle_wire_routing();
-			return cmds;
-		}
-		if hud[6].0.contains(screen_pt[0], screen_pt[1]) {
-			self.minimap_visible = !self.minimap_visible;
+		let hit = |b: &HudButton<'_>| b.bounds.contains(screen_pt[0], screen_pt[1]);
+		if let Some(tool) = self.hud_buttons(canvas_rect).into_iter().find(hit).map(|b| b.tool) {
+			cmds.extend(self.use_tool(tool, canvas_rect, scene));
 			return cmds;
 		}
 
@@ -605,14 +692,22 @@ impl FlowController {
 					cmds.push(FlowCommand::CommitNodeMoves(moves));
 				}
 			}
-			DragState::MoveGroup { group_id, delta, .. } => {
+			DragState::MoveGroup {
+				group_id,
+				delta,
+				member_ids,
+				..
+			} => {
 				if delta[0].abs() >= 1.0 || delta[1].abs() >= 1.0 {
-					let snap = self.grid_snap;
-					cmds.push(FlowCommand::CommitGroupMove {
-						group_id,
-						dx: snap_val(delta[0], snap),
-						dy: snap_val(delta[1], snap),
-					});
+					// Snap the distance, not each node, so that the group keeps its shape.
+					let [dx, dy] = delta.map(|v| snap_val(v, self.grid_snap));
+					let moves = scene
+						.nodes
+						.iter()
+						.filter(|n| member_ids.contains(&n.id))
+						.map(|n| (n.id.clone(), [n.pos[0] + dx, n.pos[1] + dy]))
+						.collect();
+					cmds.push(FlowCommand::CommitGroupMove { group_id, moves });
 				}
 			}
 			DragState::Marquee {

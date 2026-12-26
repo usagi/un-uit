@@ -58,6 +58,22 @@ fn wrap_preserves_source() {
 		}
 	}
 }
+#[cfg(feature = "wrap")]
+#[test]
+fn wrapped_text_ends_in_an_ellipsis_only_when_lines_are_missing() {
+	let text = "one two three four five";
+	let plan = |lines| Plan::wrapped(text, 9., lines, |_| 1.).unwrap();
+	let shown = |p: &Plan| p.lines().map(|l| p.display()[l.bytes()].to_string()).collect::<Vec<_>>();
+	let all = shown(&plan(9));
+	assert_eq!(all.concat(), text);
+	assert!(!plan(all.len()).elided());
+	let two = plan(2);
+	assert_eq!(shown(&two), [all[0].clone(), "three fo…".into()]);
+	assert!(two.elided() && two.original() == text);
+	assert_eq!(shown(&plan(1)), ["one two …"]);
+	assert!(Plan::wrapped(text, 9., 0, |_| 1.).is_err());
+}
+
 #[cfg(feature = "edit")]
 mod editing {
 	use super::*;

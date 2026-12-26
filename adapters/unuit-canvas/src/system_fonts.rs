@@ -1,26 +1,45 @@
 //! Bounded platform lookup for the software backend. No discovery at paint time.
-use crate::Fonts;
-use ab_glyph::{Font, FontArc, FontVec};
+use crate::{FontArc, Fonts};
 use std::{io, path::PathBuf};
 
-fn load((path, index): (PathBuf, u32)) -> io::Result<FontArc> {
-	let data = std::fs::read(&path)?;
-	FontVec::try_from_vec_and_index(data, index)
-		.map(FontArc::from)
-		.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("Unreadable font: {}", path.display())))
+/// A kind of installed face, for [`Fonts::system_typeface`]. The default is regular sans serif.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Typeface {
+	/// Mincho on Windows, for headings. Yu Mincho draws a backslash as a yen sign,
+	/// so do not show file paths in a serif face.
+	pub serif: bool,
+	pub bold: bool,
 }
 
+fn read((path, index): (PathBuf, u32)) -> io::Result<FontArc> {
+	let data = std::fs::read(&path)?;
+	// Fontconfig names a preset of a variable font in the upper half of the index.
+	FontArc::try_from_vec_and_index(data, index & 0xffff)
+		.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("Unreadable font: {}", path.display())))
+}
+/// Variable fonts start at any weight, some at the thinnest, so the wanted one is always set.
+#[cfg(target_os = "linux")]
+fn weighted(font: FontArc, face: Typeface) -> FontArc {
+	font.with_variations(&[("wght", if face.bold { 700. } else { 400. })])
+}
+
+/// The first installed face that `fits`.
 #[cfg(target_os = "windows")]
-fn choose(japanese: bool) -> io::Result<FontArc> {
+fn choose(face: Typeface, japanese: bool, fits: impl Fn(&FontArc) -> io::Result<()>) -> io::Result<FontArc> {
 	let dir = PathBuf::from(std::env::var_os("WINDIR").ok_or(io::ErrorKind::NotFound)?).join("Fonts");
-	let names: &[&str] = if japanese {
-		&["meiryo.ttc", "YuGothM.ttc", "msgothic.ttc"]
-	} else {
-		&["segoeui.ttf", "arial.ttf", "tahoma.ttf"]
+	let names: &[&str] = match (face.serif, face.bold, japanese) {
+		(false, false, false) => &["segoeui.ttf", "arial.ttf", "tahoma.ttf"],
+		(false, false, true) => &["meiryo.ttc", "YuGothM.ttc", "msgothic.ttc"],
+		(false, true, false) => &["segoeuib.ttf", "arialbd.ttf", "tahomabd.ttf"],
+		(false, true, true) => &["meiryob.ttc", "YuGothB.ttc", "msgothic.ttc"],
+		(true, false, false) => &["yumin.ttf", "BIZ-UDMinchoM.ttc", "georgia.ttf", "times.ttf"],
+		(true, false, true) => &["yumin.ttf", "BIZ-UDMinchoM.ttc", "msmincho.ttc", "meiryo.ttc", "msgothic.ttc"],
+		(true, true, false) => &["yumindb.ttf", "georgiab.ttf", "timesbd.ttf"],
+		(true, true, true) => &["yumindb.ttf", "BIZ-UDMinchoM.ttc", "msmincho.ttc", "meiryob.ttc", "msgothic.ttc"],
 	};
 	let mut last = io::Error::from(io::ErrorKind::NotFound);
 	for name in names {
-		match load((dir.join(name), 0)) {
+		match read((dir.join(name), 0)).and_then(|font| fits(&font).map(|()| font)) {
 			Ok(font) => return Ok(font),
 			Err(e) => last = e,
 		}
@@ -28,11 +47,12 @@ fn choose(japanese: bool) -> io::Result<FontArc> {
 	Err(last)
 }
 #[cfg(target_os = "linux")]
-fn choose(japanese: bool) -> io::Result<FontArc> {
-	cli(pattern(japanese))
+fn choose(face: Typeface, japanese: bool, fits: impl Fn(&FontArc) -> io::Result<()>) -> io::Result<FontArc> {
+	let font = weighted(read(fc_match(&pattern(face, japanese))?)?, face);
+	fits(&font).map(|()| font)
 }
 #[cfg(target_os = "linux")]
-fn cli(pattern: &str) -> io::Result<FontArc> {
+fn fc_match(pattern: &str) -> io::Result<(PathBuf, u32)> {
 	use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
 	let out = Command::new("fc-match").args(["-f", "%{index}:%{file}", pattern]).output()?;
 	if !out.status.success() {
@@ -44,29 +64,53 @@ fn cli(pattern: &str) -> io::Result<FontArc> {
 		.ok()
 		.and_then(|v| v.parse::<u32>().ok())
 		.ok_or(io::ErrorKind::InvalidData)?;
-	load((PathBuf::from(OsStr::from_bytes(&bytes[sep + 1..])), index))
+	Ok((PathBuf::from(OsStr::from_bytes(&bytes[sep + 1..])), index))
 }
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn choose(_: bool) -> io::Result<FontArc> {
+fn choose(_: Typeface, _: bool, _: impl Fn(&FontArc) -> io::Result<()>) -> io::Result<FontArc> {
 	Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(target_os = "linux")]
-fn pattern(japanese: bool) -> &'static str {
-	if japanese {
-		"sans-serif:lang=ja:charset=65e5"
-	} else {
-		"sans-serif:lang=en"
+fn pattern(face: Typeface, japanese: bool) -> String {
+	let family = if face.serif { "serif" } else { "sans-serif" };
+	let weight = if face.bold { ":bold" } else { "" };
+	let language = if japanese { ":lang=ja:charset=65e5" } else { ":lang=en" };
+	format!("{family}{weight}{language}")
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn patterns_name_family_weight_and_language() {
+	let bold_serif = Typeface { serif: true, bold: true };
+	assert_eq!(pattern(Typeface::default(), false), "sans-serif:lang=en");
+	assert_eq!(pattern(Typeface::default(), true), "sans-serif:lang=ja:charset=65e5");
+	assert_eq!(pattern(bold_serif, true), "serif:bold:lang=ja:charset=65e5");
+}
+
+/// A path with a yen sign for each backslash would mislead. Serif faces are for headings.
+fn latin(face: Typeface, font: &FontArc) -> io::Result<()> {
+	let (slash, yen) = (font.glyph_id('\\'), font.glyph_id('¥'));
+	if !face.serif && (slash == 0 || yen == 0 || slash == yen) {
+		return Err(io::Error::other("UI font must distinguish backslash and yen"));
 	}
+	Ok(())
 }
 
 impl Fonts {
 	/// Use a host-provided Fontconfig matcher, retaining face indices, validation
 	/// and lazy Japanese fallback. Lookup errors propagate to the host.
 	#[cfg(target_os = "linux")]
-	pub fn with_fontconfig(mut resolve: impl FnMut(&str) -> io::Result<(PathBuf, u32)>) -> io::Result<Self> {
-		let mut fonts = Self::latin_face(load(resolve(pattern(false))?)?)?;
-		fonts.ensure_with(|| load(resolve(pattern(true))?))?;
+	pub fn with_fontconfig(resolve: impl FnMut(&str) -> io::Result<(PathBuf, u32)>) -> io::Result<Self> {
+		Self::with_fontconfig_typeface(Typeface::default(), resolve)
+	}
+	/// Like [`Self::with_fontconfig`] for another kind of face.
+	#[cfg(target_os = "linux")]
+	pub fn with_fontconfig_typeface(face: Typeface, mut resolve: impl FnMut(&str) -> io::Result<(PathBuf, u32)>) -> io::Result<Self> {
+		let mut find = |japanese| Ok::<_, io::Error>(weighted(read(resolve(&pattern(face, japanese))?)?, face));
+		let primary = find(false)?;
+		latin(face, &primary)?;
+		let mut fonts = Self::new(primary);
+		fonts.ensure_with(|| find(true))?;
 		Ok(fonts)
 	}
 
@@ -82,13 +126,16 @@ impl Fonts {
 			let dir = PathBuf::from(std::env::var_os("WINDIR").ok_or(io::ErrorKind::NotFound)?).join("Fonts");
 			["seguiemj.ttf", "seguisym.ttf"]
 				.into_iter()
-				.filter_map(|name| load((dir.join(name), 0)).ok())
-				.find(|font| font.glyph_id(ch).0 != 0 && font.outline(font.glyph_id(ch)).is_some())
+				.filter_map(|name| read((dir.join(name), 0)).ok())
+				.find(|font| font.glyph_id(ch) != 0 && font.outline(font.glyph_id(ch)).is_some())
 		};
 		#[cfg(target_os = "linux")]
 		let font = {
-			let face = cli(&format!("sans-serif:charset={:x}", ch as u32))?;
-			(face.glyph_id(ch).0 != 0 && face.outline(face.glyph_id(ch)).is_some()).then_some(face)
+			let face = weighted(
+				read(fc_match(&format!("sans-serif:charset={:x}", ch as u32))?)?,
+				Typeface::default(),
+			);
+			(face.glyph_id(ch) != 0 && face.outline(face.glyph_id(ch)).is_some()).then_some(face)
 		};
 		self.add_fallback(font.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no outline for U+{:04X}", ch as u32)))?);
 		Ok(true)
@@ -171,20 +218,30 @@ impl Fonts {
 		let _ = fonts.ensure_color_emoji();
 		Ok(fonts)
 	}
-	pub fn system_latin() -> io::Result<Self> {
-		Self::latin_face(choose(false)?)
+	/// Load an installed face of another kind with its Japanese fallback, usually for
+	/// [`Fonts::set_role`]. Systems without such a face may give the closest one they have.
+	///
+	/// ```no_run
+	/// use unuit_canvas::{FontRole, Fonts, Typeface};
+	/// # fn main() -> std::io::Result<()> {
+	/// let mut fonts = Fonts::system()?;
+	/// let face = |serif, bold| Fonts::system_typeface(Typeface { serif, bold });
+	/// fonts.set_role(FontRole::Strong, face(false, true)?);
+	/// fonts.set_role(FontRole::Heading, face(true, true)?);
+	/// # Ok(()) }
+	/// ```
+	pub fn system_typeface(face: Typeface) -> io::Result<Self> {
+		let mut fonts = Self::new(choose(face, false, |font| latin(face, font))?);
+		fonts.ensure_with(|| choose(face, true, |_| Ok(())))?;
+		Ok(fonts)
 	}
-	fn latin_face(font: FontArc) -> io::Result<Self> {
-		let slash = font.glyph_id('\\');
-		let yen = font.glyph_id('¥');
-		if slash.0 == 0 || yen.0 == 0 || slash == yen {
-			return Err(io::Error::other("UI font must distinguish backslash and yen"));
-		}
-		Ok(Self::new(font))
+	pub fn system_latin() -> io::Result<Self> {
+		let face = Typeface::default();
+		Ok(Self::new(choose(face, false, |font| latin(face, font))?))
 	}
 	/// Keep the application's primary face. Missing Japanese coverage is explicit.
 	pub fn ensure_japanese(&mut self) -> io::Result<()> {
-		self.ensure_with(|| choose(true))
+		self.ensure_with(|| choose(Typeface::default(), true, |_| Ok(())))
 	}
 	fn ensure_with(&mut self, lookup: impl FnOnce() -> io::Result<FontArc>) -> io::Result<()> {
 		let sample = "あカ日本語";
@@ -194,7 +251,7 @@ impl Fonts {
 		let fallback = lookup()?;
 		if sample
 			.chars()
-			.any(|ch| self.missing(ch.encode_utf8(&mut [0; 4])).is_some() && fallback.glyph_id(ch).0 == 0)
+			.any(|ch| self.missing(ch.encode_utf8(&mut [0; 4])).is_some() && fallback.glyph_id(ch) == 0)
 		{
 			return Err(io::Error::other("Install a Japanese font or provide a fallback"));
 		}

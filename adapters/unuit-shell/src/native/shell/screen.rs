@@ -1183,6 +1183,7 @@ impl Plan {
 		};
 		let id = match outcome {
 			Outcome::Changed(i) | Outcome::Submit(i) | Outcome::Toggled(i, _) | Outcome::Activate(i) | Outcome::Focus(Some(i)) => i,
+			Outcome::Decided { list, .. } => list,
 			_ => return None,
 		};
 		if let Outcome::Activate(_) = outcome {

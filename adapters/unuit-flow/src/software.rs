@@ -92,7 +92,7 @@ pub fn render_flow(
 	let vp = ctrl.viewport;
 	let eff_pos = ctrl.effective_positions_map(scene);
 	let connected_ports = scene.connected_ports();
-	let mut focus_nodes: HashSet<&str> = ctrl.selected_nodes.iter().map(String::as_str).collect();
+	let mut focus_nodes: HashSet<&str> = ctrl.selected_nodes().iter().map(String::as_str).collect();
 	if let Some(h) = ctrl.hovered_node.as_deref() {
 		focus_nodes.insert(h);
 	}
@@ -191,7 +191,7 @@ pub fn render_flow(
 					continue;
 				}
 				let col = g.color.unwrap_or(pal.accent);
-				let selected = ctrl.selected_group.as_deref() == Some(g.id.as_str());
+				let selected = ctrl.selected_group() == Some(g.id.as_str());
 				let r = (10.0 * vp.zoom).clamp(3.0, 12.0);
 				let draw_hdr_h = hdr_h.min(sb.h);
 				c.rect_alpha(sb, r, col, if selected { 0.13 } else { 0.07 }, 0.0);
@@ -726,11 +726,8 @@ pub fn render_flow(
 				c.rect_alpha(mq, 4.0, pal.accent_bright, 0.85, 1.2);
 			}
 
-			for (b, label) in ctrl.hud_buttons(rect) {
-				let is_snap_on = label == "Snap" && ctrl.grid_snap > 0.0;
-				let is_route_on = label == "Route" && ctrl.wire_routing == WireRouting::Orthogonal;
-				let is_map_on = label == "Map" && ctrl.minimap_visible;
-				let active = is_snap_on || is_route_on || is_map_on;
+			for button in ctrl.hud_buttons(rect) {
+				let (b, active) = (button.bounds, button.on);
 				c.rect_alpha(
 					b,
 					7.0,
@@ -749,7 +746,7 @@ pub fn render_flow(
 					if active { 0.95 } else { 0.78 },
 					1.0,
 				);
-				if let Ok(run) = c.prepare(label, 10.5, b.h, Mode::End(b.w)) {
+				if let Ok(run) = c.prepare(button.label, 10.5, b.h, Mode::End(b.w)) {
 					let tw = run.plan().lines().next().map_or(0.0, |l| l.width());
 					c.text(
 						area(b.x + (b.w - tw) * 0.5, b.y, b.w, b.h),
@@ -759,14 +756,16 @@ pub fn render_flow(
 					);
 				}
 			}
-			// Zoom percentage badge right next to 7-button HUD strip
-			let z_lbl = format!("{}%", (vp.zoom * 100.0).round() as i32);
-			let zb = area(rect.x + 352.0, rect.bottom() - 42.0, 50.0, 28.0);
-			c.rect_alpha(zb, 7.0, pal.card_bg, 0.86, 0.0);
-			c.rect_alpha(zb, 7.0, pal.card_border, 0.65, 1.0);
-			if let Ok(run) = c.prepare(&z_lbl, 10.5, zb.h, Mode::End(zb.w)) {
-				let tw = run.plan().lines().next().map_or(0.0, |l| l.width());
-				c.text(area(zb.x + (zb.w - tw) * 0.5, zb.y, zb.w, zb.h), &run, pal.text_secondary, 0.0);
+			// Zoom percentage badge beside the tools
+			if ctrl.hud_visible {
+				let z_lbl = format!("{}%", (vp.zoom * 100.0).round() as i32);
+				let zb = area(rect.x + 352.0, rect.bottom() - 42.0, 50.0, 28.0);
+				c.rect_alpha(zb, 7.0, pal.card_bg, 0.86, 0.0);
+				c.rect_alpha(zb, 7.0, pal.card_border, 0.65, 1.0);
+				if let Ok(run) = c.prepare(&z_lbl, 10.5, zb.h, Mode::End(zb.w)) {
+					let tw = run.plan().lines().next().map_or(0.0, |l| l.width());
+					c.text(area(zb.x + (zb.w - tw) * 0.5, zb.y, zb.w, zb.h), &run, pal.text_secondary, 0.0);
+				}
 			}
 
 			// Floating diagnostic pill when dragging wire onto an incompatible port

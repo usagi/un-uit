@@ -8,8 +8,8 @@ use unuit_flow::layout::{
 };
 use unuit_flow::software::{FlowPalette, render_flow};
 use unuit_flow::{
-	ConnectCheck, EdgeStyle, FlowCommand, FlowController, FlowEdge, FlowGroup, FlowNode, FlowPort, FlowScene, PortKind, PortSide, Viewport,
-	WireRouting, parse_hex_color, port_world_pos,
+	ConnectCheck, EdgeStyle, FlowCommand, FlowController, FlowEdge, FlowGroup, FlowNode, FlowPort, FlowScene, HudTool, PortKind, PortSide,
+	Viewport, WireRouting, parse_hex_color, port_world_pos,
 };
 
 #[test]
@@ -156,7 +156,7 @@ fn controller_drag_wire_and_group_move() {
 	assert_eq!(exact, vec![FlowCommand::CommitNodeMoves(vec![("a".into(), [150.0, 130.0])])]);
 
 	// Focus selection centers on selected node
-	ctrl.selected_nodes = vec!["b".into()];
+	ctrl.select_nodes(["b"]);
 	ctrl.focus_selection(rect, &scene);
 	assert!(ctrl.viewport.zoom >= 0.7 && ctrl.viewport.zoom <= 1.05);
 }
@@ -364,4 +364,79 @@ fn software_render_60_nodes_115_edges_smoke() {
 	let elapsed = start.elapsed();
 	eprintln!("unuit-flow 60n/115e/6g fit frame: {:.2} ms", elapsed.as_secs_f64() * 1000.0);
 	assert!(buf.iter().any(|&px| px != pal.canvas_bg));
+}
+
+fn two_grouped_nodes() -> FlowScene {
+	let node = |id, x| FlowNode::new(id, id, "", [x, 103.0]);
+	FlowScene {
+		nodes: vec![node("a", 107.0), node("b", 520.0), node("alone", 1200.0)],
+		groups: vec![FlowGroup {
+			id: "g".into(),
+			label: "G".into(),
+			node_ids: vec!["a".into(), "b".into()],
+			color: None,
+		}],
+		..FlowScene::default()
+	}
+}
+
+#[test]
+fn a_dragged_group_reports_every_new_position_and_keeps_its_shape() {
+	let scene = two_grouped_nodes();
+	let rect = area(0.0, 0.0, 1600.0, 900.0);
+	let mut ctrl = FlowController::new();
+	ctrl.hud_visible = false;
+	let at = |ctrl: &FlowController, p| ctrl.viewport.world_to_screen(rect, p);
+	// The frame reaches above its nodes.
+	let from = at(&ctrl, [120.0, 80.0]);
+	ctrl.on_pointer_down(rect, &scene, from, false, false);
+	assert_eq!(ctrl.selected_group(), Some("g"));
+	let to = at(&ctrl, [151.0, 69.0]);
+	ctrl.on_pointer_move(rect, &scene, to, |_, _, _, _| ConnectCheck::allow());
+	assert_eq!(
+		ctrl.on_pointer_up(rect, &scene),
+		[FlowCommand::CommitGroupMove {
+			group_id: "g".into(),
+			// 31 and -11 snap to 40 and -20.
+			moves: vec![("a".into(), [147.0, 83.0]), ("b".into(), [560.0, 83.0])],
+		}]
+	);
+}
+
+#[test]
+fn tools_take_labels_and_leave_when_hidden() {
+	let scene = two_grouped_nodes();
+	let rect = area(0.0, 0.0, 1600.0, 900.0);
+	let mut ctrl = FlowController::new();
+	ctrl.set_hud_label(HudTool::Snap, "吸着");
+	let snap = ctrl.hud_buttons(rect).into_iter().find(|b| b.tool == HudTool::Snap).unwrap();
+	assert_eq!((snap.label, snap.on, snap.bounds), ("吸着", true, area(192.0, 858.0, 48.0, 28.0)));
+	let at = [snap.bounds.x + 4.0, snap.bounds.y + 4.0];
+	assert!(ctrl.on_pointer_down(rect, &scene, at, false, false).is_empty());
+	assert_eq!(ctrl.grid_snap, 0.0);
+	assert_eq!(ctrl.use_tool(HudTool::AutoLayout, rect, &scene), Some(FlowCommand::AutoLayout));
+
+	ctrl.hud_visible = false;
+	assert!(ctrl.hud_buttons(rect).is_empty());
+	ctrl.on_pointer_down(rect, &scene, at, false, false);
+	assert_eq!(ctrl.grid_snap, 0.0, "a hidden tool must not react");
+}
+
+#[test]
+fn selections_replace_each_other_and_forget_removed_items() {
+	let mut scene = two_grouped_nodes();
+	let mut ctrl = FlowController::new();
+	ctrl.select_group("g");
+	ctrl.select_nodes(["a", "alone"]);
+	assert_eq!(ctrl.selected_group(), None);
+	scene.nodes.pop();
+	ctrl.prune_selection(&scene);
+	assert_eq!(ctrl.selected_nodes(), ["a"]);
+	ctrl.select_edges(["gone"]);
+	assert!(ctrl.selected_nodes().is_empty());
+	ctrl.prune_selection(&scene);
+	assert!(ctrl.selected_edges().is_empty());
+	ctrl.select_group("g");
+	ctrl.clear_selection();
+	assert_eq!(ctrl.selected_group(), None);
 }

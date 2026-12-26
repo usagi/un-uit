@@ -15,6 +15,20 @@
 //! assert_eq!(fields.len(), 2);
 //! # }
 //! ```
+//!
+//! Everything needed for styled text is here too, without depending on `unuit-canvas`.
+//!
+//! ```
+//! use unuit_ui::software::{Align, Canvas, Cut, FontRole, Fonts, TextStyle};
+//! const TITLE: TextStyle = TextStyle::new(20.).role(FontRole::Heading).valign(Align::Center);
+//! const PATH: TextStyle = TextStyle::new(13.).cut(Cut::Middle);
+//! # fn example(canvas: &mut Canvas<'_>, heading: Fonts, fonts: &mut Fonts) -> Result<(), unuit_ui::Error> {
+//! fonts.set_role(FontRole::Heading, heading);
+//! canvas.styled_text(unuit::area(20., 16., 360., 40.), "Backup", &TITLE, 0x202020)?;
+//! canvas.styled_text(unuit::area(20., 56., 360., 20.), "C:/data/2026/backup.zip", &PATH, 0x606060)?;
+//! # Ok(())
+//! # }
+//! ```
 use crate::{
 	Error, Mode, Plan,
 	standard::{Prepared, Surface},
@@ -26,7 +40,11 @@ use unuit::Bounds;
 pub use unuit_canvas::ColorEmojiStatus;
 #[cfg(feature = "expressive")]
 pub use unuit_canvas::PolyPoint;
-pub use unuit_canvas::{Canvas, FontArc, Fonts, Measure, PixelGrid, Rgb, Run, blend_rgb, mix_rgb};
+#[cfg(feature = "system-fonts")]
+pub use unuit_canvas::Typeface;
+pub use unuit_canvas::{
+	Align, Canvas, Cut, FontArc, FontRole, Fonts, InvalidFont, Measure, PixelGrid, Rgb, Run, TextStyle, blend_rgb, mix_rgb, shrink_rgba,
+};
 #[cfg(feature = "shaping")]
 pub use unuit_canvas::{PositionedGlyph, ShapedLine, ShapedParagraph};
 

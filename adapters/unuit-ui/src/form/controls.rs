@@ -180,19 +180,22 @@ impl<K: Copy + Eq> Group<K> {
 	pub(super) fn key(&mut self, id: K, k: Key, repeat: bool) -> Outcome<K> {
 		let Some(i) = self.cursor else { return Outcome::Consumed };
 		#[cfg(feature = "routing")]
-		if self.palette {
-			match k {
-				Key::Escape => return Outcome::Forward,
-				Key::Enter if !repeat && self.range().contains(&i) => return Outcome::Submit(id),
-				_ => {}
-			}
+		if self.palette && k == Key::Escape {
+			return Outcome::Forward;
 		}
 		#[cfg(feature = "data")]
 		if self.branch_key(k) {
 			return Outcome::Consumed;
 		}
 		let next = match k {
-			Key::Enter | Key::Space => return if repeat { Outcome::Consumed } else { self.confirm(id) },
+			Key::Enter | Key::Space if repeat => return Outcome::Consumed,
+			Key::Enter if self.kind == ChoiceKind::List && self.range().contains(&i) && self.selected == Some(self.options[i].id) => {
+				return Outcome::Decided {
+					list: id,
+					row: self.options[i].id,
+				};
+			}
+			Key::Enter | Key::Space => return self.confirm(id),
 			Key::Escape => {
 				self.reset();
 				return Outcome::Consumed;
@@ -461,6 +464,8 @@ impl<K: Copy + Eq> Form<K> {
 	}
 	/// Pass a matching press/release from the same focus scope. Cancel capture
 	/// when the window loses focus or an overlay takes over.
+	/// A second click on the same list row within half a second is
+	/// [`Outcome::Decided`]. Keep the form between the two clicks.
 	pub fn click(&mut self, hit: Hit<K>) -> Outcome<K> {
 		let id = hit.id;
 		let Some(item) = hit.item else {
@@ -472,7 +477,8 @@ impl<K: Copy + Eq> Form<K> {
 		};
 		#[cfg(feature = "data")]
 		if self.marked(id).is_some() {
-			return self.select_row(id, item, false, false);
+			let out = self.select_row(id, item, false, false);
+			return self.decide(id, item, out);
 		}
 		let Some(i) = self
 			.group(id)
@@ -494,6 +500,22 @@ impl<K: Copy + Eq> Form<K> {
 		g.first = first;
 		g.cursor = Some(i);
 		g.reveal();
-		g.confirm(id)
+		let list = g.kind == ChoiceKind::List;
+		let out = g.confirm(id);
+		if list { self.decide(id, item, out) } else { out }
+	}
+	/// Turn the second of two quick clicks on a chosen row into a decision.
+	pub(super) fn decide(&mut self, list: K, row: K, out: Outcome<K>) -> Outcome<K> {
+		const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
+		if self.focus() != Some(list) || self.group(list).is_none_or(|g| g.selected != Some(row)) {
+			self.clicked = None;
+			return out;
+		}
+		let last = self.clicked.take();
+		if last.is_some_and(|(l, r, at)| (l, r) == (list, row) && at.elapsed() <= DOUBLE_CLICK) {
+			return Outcome::Decided { list, row };
+		}
+		self.clicked = Some((list, row, std::time::Instant::now()));
+		out
 	}
 }

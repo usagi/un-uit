@@ -312,21 +312,21 @@ fn rasterize_polyline(points: &[PolyPoint], seg_count: usize, cutoff: f32, scale
 	cur_gen
 }
 
-/// Deterministic even-odd ray-casting test for point-in-polygon coverage.
-fn inside_even_odd(points: &[[f32; 2]], px: f32, py: f32) -> bool {
-	let mut inside = false;
+/// Sample positions within a pixel, on both axes.
+const SAMPLES: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+
+/// Sorted places where the outline crosses the row `py`. Their number is always even.
+fn crossings(points: &[[f32; 2]], py: f32, out: &mut Vec<f32>) {
+	out.clear();
 	let mut j = points.len() - 1;
 	for (i, &[xi, yi]) in points.iter().enumerate() {
 		let [xj, yj] = points[j];
 		if (yi > py) != (yj > py) {
-			let x_intersect = (xj - xi) * (py - yi) / (yj - yi) + xi;
-			if px < x_intersect {
-				inside = !inside;
-			}
+			out.push((xj - xi) * (py - yi) / (yj - yi) + xi);
 		}
 		j = i;
 	}
-	inside
+	out.sort_unstable_by(f32::total_cmp);
 }
 
 /// Saturating additive RGB blend weighted by `weight` clamped to `[0, 2]`.
@@ -722,25 +722,41 @@ impl Canvas<'_> {
 		if l >= r || t >= bottom {
 			return;
 		}
-		const SAMPLES: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
 		let c = color & 0xffffff;
 		let inv_scale = 1. / self.scale;
+		let mut hits = vec![0_u8; r - l];
+		let mut cross = Vec::new();
 		for y in t..bottom {
-			for x in l..r {
-				let mut hits = 0_u32;
-				for sy in SAMPLES {
-					let py = (y as f32 + sy) * inv_scale;
-					for sx in SAMPLES {
-						let px = (x as f32 + sx) * inv_scale;
-						if inside_even_odd(points, px, py) {
-							hits += 1;
-						}
+			// Pixel columns that any sample row touches. The rest of the buffer stays zero.
+			let (mut from, mut to) = (r, l);
+			for sy in SAMPLES {
+				crossings(points, (y as f32 + sy) * inv_scale, &mut cross);
+				// Samples between an odd and the next even crossing are inside.
+				for pair in cross.as_chunks::<2>().0 {
+					let inside = |x: usize| {
+						SAMPLES
+							.iter()
+							.filter(|&&sx| (pair[0]..pair[1]).contains(&((x as f32 + sx) * inv_scale)))
+							.count() as u8
+					};
+					// One pixel of slack keeps rounding from hiding a sample. The samples decide.
+					let first = ((pair[0] * self.scale).floor() - 1.).clamp(l as f32, r as f32) as usize;
+					let end = ((pair[1] * self.scale).ceil() + 1.).clamp(first as f32, r as f32) as usize;
+					let solid = (first + 3).min(end)..end.saturating_sub(3).max((first + 3).min(end));
+					for x in (first..solid.start).chain(solid.end..end) {
+						hits[x - l] += inside(x);
 					}
+					for n in &mut hits[solid.start - l..solid.end - l] {
+						*n += 4;
+					}
+					(from, to) = (from.min(first), to.max(end));
 				}
-				if hits > 0 {
-					let cov = hits as f32 / 16.;
+			}
+			for x in from..to {
+				let n = std::mem::take(&mut hits[x - l]);
+				if n > 0 {
 					let p = &mut self.pixels[y * self.width + x];
-					*p = blend(*p, c, cov * a_base);
+					*p = blend(*p, c, n as f32 / 16. * a_base);
 				}
 			}
 		}
@@ -1514,6 +1530,99 @@ mod tests {
 			true,
 		);
 		assert!(((c.pixels[15 * 30 + 10] >> 8) & 255) > 100);
+	}
+
+	/// Every sample against every edge: the definition of the coverage.
+	fn inside_even_odd(points: &[[f32; 2]], px: f32, py: f32) -> bool {
+		let mut inside = false;
+		let mut j = points.len() - 1;
+		for (i, &[xi, yi]) in points.iter().enumerate() {
+			let [xj, yj] = points[j];
+			if (yi > py) != (yj > py) {
+				let x_intersect = (xj - xi) * (py - yi) / (yj - yi) + xi;
+				if px < x_intersect {
+					inside = !inside;
+				}
+			}
+			j = i;
+		}
+		inside
+	}
+
+	#[test]
+	fn polygon_alpha_equals_every_sample_against_every_edge() {
+		let mut seed = 0x2545_f491_u32;
+		let mut next = move |max: f32| {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			(seed % 100_000) as f32 / 100_000. * max
+		};
+		let (w, h) = (90_usize, 60_usize);
+		for scale in [1., 1.25, 1.5, 2.] {
+			for round in 0..60 {
+				let far = if round % 5 == 0 { 1e6 } else { 1. };
+				let mut shape: Vec<_> = (0..3 + round % 40)
+					.map(|_| [(next(140.) - 25.) * far, (next(100.) - 20.) * far])
+					.collect();
+				if round % 3 == 0 {
+					// Pixel edges, samples and level edges hit the comparisons exactly.
+					shape.iter_mut().flatten().for_each(|v| *v = (*v * 8.).round() / 8.);
+				}
+				let clip = area(4., 3., 38., 24.);
+				let bg: Vec<u32> = (0..w * h).map(|i| (i as u32).wrapping_mul(0x010307) & 0xffffff).collect();
+				let mut fast = bg.clone();
+				let mut fonts = empty_fonts();
+				let mut c = Canvas::new(&mut fast, w, scale, &mut fonts).unwrap();
+				let [l, t, r, b] = c.clip_bounds(clip);
+				c.clipped(clip, |c| c.polygon_alpha(&shape, 0x3399cc, 0.8)).unwrap();
+				for y in 0..h {
+					for x in 0..w {
+						let mut n = 0;
+						for (sx, sy) in SAMPLES.iter().flat_map(|x| SAMPLES.map(|y| (*x, y))) {
+							let at = |v: usize, s: f32| (v as f32 + s) * (1. / scale);
+							n += u32::from(inside_even_odd(&shape, at(x, sx), at(y, sy)));
+						}
+						let inside = (l..r).contains(&x) && (t..b).contains(&y);
+						let i = y * w + x;
+						let want = if inside && n > 0 {
+							blend(bg[i], 0x3399cc, n as f32 / 16. * 0.8)
+						} else {
+							bg[i]
+						};
+						assert_eq!(fast[i], want, "scale {scale} round {round} at {x},{y}");
+					}
+				}
+			}
+		}
+	}
+	/// By hand: cargo test --release --all-features polygon_cost -- --ignored --nocapture
+	#[test]
+	#[ignore = "measurement"]
+	fn polygon_cost() {
+		let mut shape: Vec<_> = (0..64).map(|i| [i as f32 * 16., 200. + (i as f32 * 0.7).sin() * 90.]).collect();
+		shape.extend([[1010., 600.], [0., 600.]]);
+		let mut out = vec![0; 2048 * 1200];
+		let mut fonts = empty_fonts();
+		let mut c = Canvas::new(&mut out, 2048, 2., &mut fonts).unwrap();
+		let start = std::time::Instant::now();
+		for _ in 0..20 {
+			c.polygon_alpha(&shape, 0x335577, 0.8);
+		}
+		println!("polygon {:.2} ms", start.elapsed().as_secs_f32() * 50.);
+		let start = std::time::Instant::now();
+		let mut n = 0;
+		for y in 0..1200 {
+			for x in 0..2020 {
+				for (sx, sy) in SAMPLES.iter().flat_map(|x| SAMPLES.map(|y| (*x, y))) {
+					n += u32::from(inside_even_odd(&shape, (x as f32 + sx) * 0.5, (y as f32 + sy) * 0.5));
+				}
+			}
+		}
+		println!(
+			"every sample against every edge {:.2} ms ({n})",
+			start.elapsed().as_secs_f32() * 1000.
+		);
 	}
 
 	#[test]

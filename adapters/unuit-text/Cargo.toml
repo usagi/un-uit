@@ -1,6 +1,6 @@
 [package]
 name = "unuit-text"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/usagi/un-uit"
@@ -17,7 +17,7 @@ required-features = ["ellipsis"]
 
 [dependencies]
 unuit = { version = "2.0.0", path = "../..", default-features = false, features = ["widgets"] }
-cosmic-text = "0.14"
+cosmic-text = "0.19"
 unicode-segmentation = { version = "1.14", optional = true }
 
 [lints]

@@ -119,7 +119,8 @@ impl<K: Copy + Eq, A: Clone + Eq> Palette<K, A> {
 			Outcome::Changed(id) if id == self.list => {
 				f.set_enabled(self.run, true);
 			}
-			Outcome::Submit(id) if id == self.query || id == self.list => return self.request(catalog, f),
+			Outcome::Submit(id) if id == self.query => return self.request(catalog, f),
+			Outcome::Decided { list, .. } if list == self.list => return self.request(catalog, f),
 			Outcome::Activate(id) if id == self.run => return self.request(catalog, f),
 			_ => {}
 		}

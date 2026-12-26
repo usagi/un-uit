@@ -368,6 +368,7 @@ impl ProjectLink {
 			Changed(k) if *k == id => 3,
 			Activate(k) if *k == id => 4,
 			Submit(k) if *k == id => 5,
+			Decided { list, .. } if *list == id => 7,
 			_ => return false,
 		};
 		self.report_instance(ui, target, event, f.focus() == Some(id))
