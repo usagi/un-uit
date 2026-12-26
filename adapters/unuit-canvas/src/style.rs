@@ -167,6 +167,10 @@ impl Canvas<'_> {
 			fonts: self.fonts.role_mut(role),
 		})
 	}
+	/// [`Fonts::text_extent`] with the fonts of this canvas, to measure while drawing.
+	pub fn text_extent(&mut self, text: &str, style: &TextStyle, width: f32) -> Result<(f32, f32), Error> {
+		self.fonts.text_extent(text, style, width)
+	}
 	/// Draw `text` inside `b` and return the height it took. Nothing is drawn outside the box.
 	/// A box too narrow for even one character stays empty.
 	pub fn styled_text(&mut self, b: Bounds, text: &str, style: &TextStyle, ink: u32) -> Result<f32, Error> {

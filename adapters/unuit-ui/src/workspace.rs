@@ -787,7 +787,8 @@ impl<K: Copy + Eq> Workspace<K> {
 		};
 		if let Some([_, mut sep, right]) = root.pane_bounds(body) {
 			self.body = Some(body.local(0., 0., right.right() - body.x, body.h));
-			sep.h = h;
+			// Stop above help and notices, which span both panes.
+			sep.h = (h - root.reserved_height()).max(0.);
 			self.bar.cells.push(Cell {
 				slot: Slot::Divider,
 				b: sep,

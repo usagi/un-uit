@@ -1,6 +1,6 @@
 [package]
 name = "unuit-ui"
-version = "4.0.0"
+version = "4.1.0"
 rust-version = "1.100.0"
 edition = "2024"
 license = "MIT"
@@ -23,12 +23,13 @@ expressive = ["canvas", "unuit-canvas/expressive"]
 color-emoji = ["canvas", "unuit-canvas/color-emoji"]
 shaping = ["canvas", "unuit-canvas/shaping"]
 repeat = ["forms"]
+stage = ["canvas", "routing", "unuit/input"]
 live = ["data", "repeat", "dep:unuit-workbench", "unuit-workbench/data", "unuit-workbench/live", "unuit-workbench/repeat"]
 
 [dependencies]
 unuit-line = { version = "2.1.0", path = "../unuit-line", features = ["edit"] }
 unuit = { version = "2.0.0", path = "../..", optional = true, default-features = false, features = ["layout"] }
-unuit-canvas = { version = "3.0.0", path = "../unuit-canvas", optional = true, default-features = false }
+unuit-canvas = { version = "3.1.0", path = "../unuit-canvas", optional = true, default-features = false }
 unuit-workbench = { version = "3.0.0", path = "../unuit-workbench", optional = true, default-features = false }
 winit = { version = "0.30.13", optional = true, default-features = false, features = ["x11", "rwh_06"] }
 arboard = { version = "3.7", optional = true, default-features = false }

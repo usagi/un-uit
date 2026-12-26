@@ -8,7 +8,7 @@
 unuit = { path = "../un-uit", features = ["layout", "input"] }
 ```
 
-## 用途に合わせて選ぶ（UNUIT 4.0 クレート・feature 一覧）
+## 用途に合わせて選ぶ（UNUIT 4.1 クレート・feature 一覧）
 
 | やりたいこと | クレート | 主な feature | 主な入口 |
 |---|---|---|---|
@@ -21,10 +21,12 @@ unuit = { path = "../un-uit", features = ["layout", "input"] }
 | カラー絵文字・旗・ZWJ リガチャ（Win/Linux/macOS） | `unuit-canvas` | `color-emoji` | `Fonts::add_color_fallback` / `color_emoji_status` |
 | 再利用可能なノードグラフ描画・配置・操作 | `unuit-flow` | `software` | [adapters/unuit-flow/](adapters/unuit-flow/) |
 | テキスト欄・フォーム・2 ペイン分割 | `unuit-ui` | `(default)`, `forms` | [adapters/unuit-ui/](adapters/unuit-ui/) |
+| 画面の下端に固定した知らせの帯 | `unuit-ui` | `forms`, `routing` | [Form::notice_band](adapters/unuit-ui/src/form/guidance.rs) |
 | 等高の表・行右クリック・3 状態秘密入力 | `unuit-ui` | `data`, `secret` | [Grid / GridEvent::Menu](adapters/unuit-ui/src/form/grid.rs) / [SecretEdit](adapters/unuit-ui/src/secret.rs) |
 | イベントルーティング・ダイアログ・Folder/Flat タブ（分数 DPI・仕様注入） | `unuit-ui` | `routing`, `workspace` | [routing::Router](adapters/unuit-ui/src/routing.rs) / [Workspace::with_tab_sheet_spec](adapters/unuit-ui/src/workspace.rs) |
 | ネイティブ窓・位置復元・常駐トレイ小窓・観測フック | `unuit-shell` | `(default)` / `--no-default-features` | [Wake / Options::{hide_on_blur, on_window_created, try_on_window_created, on_visibility_changed}](adapters/unuit-shell/src/native.rs) |
 | 開いたまま左右へ広げる窓 | `unuit-shell` | `(default)` / `--no-default-features` | [WindowExtension](adapters/unuit-shell/src/native/extension.rs) |
+| 画面をすべて自分で描く窓（入力欄・日本語変換・焦点・スライダー・スクロール付き） | `unuit-shell` | `stage` | [run_screen](adapters/unuit-shell/src/native/stage.rs) / [stage::Stage](adapters/unuit-ui/src/stage.rs)（窓なし） / [例](adapters/unuit-shell/examples/screen.rs) |
 | 複数画面・独自描画との合成シェル・設定アプリ | `unuit-shell` | `desktop` | [shell::Desktop](adapters/unuit-shell/src/native/shell.rs) / [app::App](adapters/unuit-shell/src/app.rs) |
 | 画面コード生成・配置推定（`[build-dependencies]`） | `unuit-workbench` | `data`, `canvas`, `live` | [adapters/unuit-workbench/](adapters/unuit-workbench/) |
 | Windows Direct2D / DirectWrite 描画 | `unuit-d2d` | `widgets` | [adapters/unuit-d2d/](adapters/unuit-d2d/) |
@@ -34,7 +36,7 @@ unuit = { path = "../un-uit", features = ["layout", "input"] }
 
 Wayland では `xdg_toplevel` の `set_visible(false)` が無効なため、常駐小窓の `hide()` はネイティブサーフェスを破棄してイベントループを維持し、`show()` / `show_at()` で再生成します（`on_window_created` / `try_on_window_created` は再生成ごとに呼ばれ、`show_at()` の座標配置はコンポジター管理です）。
 
-1.x（`unuit-field` / `unuit-desktop`）からの移行は [MIGRATION-2.0.md](MIGRATION-2.0.md)、2.x からの移行・3.0 互換表は [MIGRATION-3.0.md](MIGRATION-3.0.md)、3.x からの移行・4.0 互換表は [MIGRATION-4.0.md](MIGRATION-4.0.md) を参照してください。
+1.x（`unuit-field` / `unuit-desktop`）からの移行は [MIGRATION-2.0.md](MIGRATION-2.0.md)、2.x からの移行・3.0 互換表は [MIGRATION-3.0.md](MIGRATION-3.0.md)、3.x からの移行・4.0 互換表と 4.1 の追加は [MIGRATION-4.0.md](MIGRATION-4.0.md) を参照してください。
 
 ## 動かしてみる
 
@@ -45,6 +47,7 @@ cargo run --locked --example package_list --features layout,input
 cargo run --locked --manifest-path adapters/unuit-shell/Cargo.toml --example profiles
 cargo run --locked --manifest-path adapters/unuit-shell/Cargo.toml --example tray_popup -- <font.ttf>
 cargo run --locked --manifest-path adapters/unuit-shell/Cargo.toml --example folder_tabs --features desktop
+cargo run --locked --manifest-path adapters/unuit-shell/Cargo.toml --example screen --features stage
 ```
 
 [一覧の例](examples/package_list.rs) はウィンドウを開かずに配置と入力を試せます。

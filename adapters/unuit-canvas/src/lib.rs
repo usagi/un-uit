@@ -189,6 +189,21 @@ impl Canvas<'_> {
 }
 #[cfg(test)]
 #[test]
+fn a_borrowed_canvas_keeps_the_clip() {
+	let (mut px, mut fonts) = (vec![0; 100], Fonts::empty());
+	let mut c = Canvas::new(&mut px, 10, 1., &mut fonts).unwrap();
+	let mut part = c.inside(unuit::area(2., 2., 4., 4.));
+	part.inside(unuit::area(4., 4., 9., 9.))
+		.rect(unuit::area(0., 0., 10., 10.), 0., 7, 0.);
+	part.reborrow().rect(unuit::area(0., 0., 3., 3.), 0., 5, 0.);
+	assert_eq!(c.clip_pixels(), [0, 0, 10, 10]);
+	assert_eq!(
+		(px.iter().filter(|p| **p == 7).count(), px.iter().filter(|p| **p == 5).count()),
+		(4, 1)
+	);
+}
+
+#[test]
 fn rgb_crop_scale_and_clip() {
 	let pixels = [0, 0xff123456, 2, 77, 0, 3, 4];
 	assert!(Rgb::new(&pixels, 3, 3, 4).is_err());
@@ -598,6 +613,24 @@ impl<'a> Canvas<'a> {
 		let mut child = Canvas::new(self.pixels, self.width, self.scale * factor, self.fonts)?;
 		child.scissor = self.scissor;
 		Ok(draw(&mut child))
+	}
+	/// Borrow this canvas as a value, to keep in a drawing helper of your own.
+	pub fn reborrow(&mut self) -> Canvas<'_> {
+		Canvas {
+			pixels: self.pixels,
+			scissor: self.scissor,
+			width: self.width,
+			scale: self.scale,
+			fonts: self.fonts,
+		}
+	}
+	/// Like [`Canvas::reborrow`], drawing only inside `b` and the current clip.
+	pub fn inside(&mut self, b: Bounds) -> Canvas<'_> {
+		let scissor = self.clip(b);
+		Canvas {
+			scissor,
+			..self.reborrow()
+		}
 	}
 	/// Current half-open physical clip `[left, top, right, bottom]`.
 	pub fn clip_pixels(&self) -> [usize; 4] {

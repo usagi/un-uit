@@ -1022,6 +1022,45 @@ mod standard_render {
 		assert_eq!(f.pane_bounds(b).unwrap()[0].w, 200.);
 		assert!(Split::new(3, [120., 120.], Width::Ratio(f32::NAN)).is_err());
 	}
+	#[cfg(feature = "routing")]
+	#[test]
+	fn a_notice_band_stays_at_the_bottom_edge() {
+		let form = || {
+			let mut f = Form::new([Action::new(1, "Left").build(), Action::new(2, "Right").build()]).unwrap();
+			f.split(Split::new(2, [120., 120.], Width::Ratio(0.5)).unwrap()).unwrap();
+			f
+		};
+		let b = area(10., 10., 416., 320.);
+		let mut f = form();
+		let bare = f.panel_height(b, Style::default()).unwrap();
+		f.notice(Severity::Info, "follows");
+		assert_eq!(
+			f.paint_all(b, PanelStyle::default(), &mut Trace::default(), |_| {}).unwrap(),
+			bare + 38.
+		);
+		assert_eq!(f.pane_bounds(b).unwrap()[1].h, 320.);
+
+		f.notice_band(true);
+		for text in [Some("ok"), None] {
+			match text {
+				Some(t) => f.notice(Severity::Success, t),
+				None => f.clear_notice(),
+			}
+			assert_eq!(f.reserved_height(), 42.);
+			assert_eq!(f.panel_height(b, Style::default()).unwrap(), bare + 42., "place is kept");
+			assert_eq!(f.paint_all(b, PanelStyle::default(), &mut Trace::default(), |_| {}).unwrap(), 320.);
+			assert_eq!(f.pane_bounds(b).unwrap().map(|p| p.bottom()), [288.; 3]);
+		}
+		// Scrolling fills exactly what is left.
+		f.scrollable(b.h - f.reserved_height()).unwrap();
+		assert_eq!(f.paint_all(b, PanelStyle::default(), &mut Trace::default(), |_| {}).unwrap(), 320.);
+		assert!(f.scrollable(b.h).is_ok());
+		assert!(f.paint_all(b, PanelStyle::default(), &mut Trace::default(), |_| {}).is_err());
+		// Turning it off, or never on, costs nothing.
+		let mut plain = form();
+		plain.notice_band(false);
+		assert_eq!(plain.reserved_height(), 0.);
+	}
 	#[cfg(feature = "workspace")]
 	#[test]
 	fn menu_stops_pending_activation_and_shares_the_live_reason() {

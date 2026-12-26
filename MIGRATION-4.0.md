@@ -104,3 +104,18 @@ FlowCommand::CommitGroupMove { group_id, moves } => { /* moves は全員の新�
 - 依存クレートは増えます。`unuit-canvas` の既定構成は 9 から 23 になり、そのうち 8 は組み立て時だけ使います。
 - 実行ファイルは、小さなアプリで約 0.1 MB、実際のアプリ 2 本で約 0.2 MB 増えました。
 - `unuit-text` には、`cosmic-text` が使う `fontdb` を通じて `ttf-parser` が残ります。
+
+## 9. 4.1 で追加した機能
+
+`unuit-canvas` 3.1.0、`unuit-ui` と `unuit-shell` 4.1.0 です。ほかのクレートは変わりません。追加だけなので、4.0 のコードはそのまま使えます。
+
+- **自分で描く画面**：`unuit-shell` の `stage` を有効にして、`run_screen` に `Screen` を渡します。描きながら `Frame::press`、`slider`、`scroll`、`field` で操作できる場所を登録すると、焦点移動、重なり、スクロール、文字の入力と日本語変換を引き受け、結果を `Signal` で知らせます。窓を自分で持つ場合は、`unuit-ui` の `stage` にある `Stage` だけを使えます。例は [screen.rs](adapters/unuit-shell/examples/screen.rs) です。
+- **選んで写せる文字**：`Frame::selectable` は、幅で折り返した文章を描き、使った高さを返します。
+- **窓の位置の復元**：`Options::restore` に、前回 `on_placement_exit` で受け取った `WindowPlacement` を渡します。位置が今の画面の外なら、位置だけ OS に任せます。
+- **知らせの帯**：`Form::notice_band(true)` で、`Form::notice` を画面の下端に固定します。知らせがない間も場所を空けておきます。`Form::scrollable` を使う時は、高さから `Form::reserved_height` を引きます。
+- **描画の下請け**：`Canvas::inside` と `reborrow` は、描画先を値として渡せる形で返します。`Canvas::text_extent` は、描いている途中で文字の大きさを測ります。
+
+直した不具合：
+
+- 左右に割った `Workspace` の仕切り線が、知らせと説明の行を貫かなくなりました。
+- 区画の中のフォームで知らせや説明を使っても、描画に失敗しなくなりました。

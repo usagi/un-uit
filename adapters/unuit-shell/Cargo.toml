@@ -1,6 +1,6 @@
 [package]
 name = "unuit-shell"
-version = "4.0.0"
+version = "4.1.0"
 rust-version = "1.100.0"
 edition = "2024"
 license = "MIT"
@@ -20,6 +20,7 @@ expressive = ["unuit-canvas/expressive", "unuit-ui/expressive"]
 color-emoji = ["unuit-canvas/color-emoji", "unuit-ui/color-emoji"]
 shaping = ["unuit-canvas/shaping", "unuit-ui/shaping"]
 repeat = ["unuit-ui/repeat"]
+stage = ["unuit-ui/stage"]
 live = [
     "desktop",
     "repeat",
@@ -84,13 +85,17 @@ name = "app"
 required-features = ["desktop"]
 
 [[example]]
+name = "screen"
+required-features = ["stage"]
+
+[[example]]
 name = "workbench"
 required-features = ["desktop"]
 
 [dependencies]
 unuit = { version = "2.0.0", path = "../..", default-features = false, features = ["layout"] }
-unuit-canvas = { version = "3.0.0", path = "../unuit-canvas", default-features = false }
-unuit-ui = { version = "4.0.0", path = "../unuit-ui", default-features = false, features = ["forms", "canvas", "routing", "clipboard"] }
+unuit-canvas = { version = "3.1.0", path = "../unuit-canvas", default-features = false }
+unuit-ui = { version = "4.1.0", path = "../unuit-ui", default-features = false, features = ["forms", "canvas", "routing", "clipboard"] }
 unuit-workbench = { version = "3.0.0", path = "../unuit-workbench", optional = true, default-features = false }
 winit = { version = "0.30.13", default-features = false, features = ["x11", "rwh_06", "wayland", "wayland-dlopen"] }
 softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }

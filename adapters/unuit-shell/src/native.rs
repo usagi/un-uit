@@ -20,7 +20,7 @@ use unuit_ui::{
 use unuit_ui::{Mode, standard::Surface};
 use winit::{
 	application::ApplicationHandler,
-	dpi::{LogicalSize, PhysicalPosition},
+	dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
 	event::{KeyEvent, WindowEvent},
 	event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
 	keyboard::ModifiersState,
@@ -30,6 +30,10 @@ mod extension;
 #[cfg(feature = "desktop")]
 pub mod shell;
 pub use extension::{WindowExtension, WindowSide};
+#[cfg(feature = "stage")]
+mod stage;
+#[cfg(feature = "stage")]
+pub use stage::{Cx, Post, Screen, run_screen};
 #[cfg(feature = "desktop")]
 type PaintSide<'a, K> = dyn Fn(&Form<K>, Bounds, &mut Canvas<'_>) -> Result<()> + 'a;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -190,6 +194,16 @@ pub(crate) fn is_wayland_display(_events: &ActiveEventLoop) -> bool {
 	false
 }
 
+/// Whether enough of a title bar lies on some monitor (position, size) to drag it.
+fn reachable((x, y): (i32, i32), width: u32, monitors: impl IntoIterator<Item = ((i32, i32), (u32, u32))>) -> bool {
+	let (x, y, right) = (i64::from(x), i64::from(y), i64::from(x) + i64::from(width));
+	monitors.into_iter().any(|((left, top), (w, h))| {
+		let (left, top) = (i64::from(left), i64::from(top));
+		let (end, bottom) = (left + i64::from(w), top + i64::from(h));
+		right.min(end) - x.max(left) >= 80 && y >= top - 16 && y <= bottom - 40
+	})
+}
+
 pub struct Options<K> {
 	pub attributes: WindowAttributes,
 	/// Minimum content width, in logical pixels. Height follows the declarations.
@@ -202,6 +216,7 @@ pub struct Options<K> {
 	placement_exit: Option<PlacementHook>,
 	hide_on_blur: bool,
 	extension: WindowExtension,
+	restore: Option<WindowPlacement>,
 	window_created: Option<WindowCreatedHook>,
 	visibility_changed: Option<VisibilityHook>,
 }
@@ -217,6 +232,7 @@ impl<K> Options<K> {
 			placement_exit: None,
 			hide_on_blur: false,
 			extension: WindowExtension::default(),
+			restore: None,
 			window_created: None,
 			visibility_changed: None,
 		}
@@ -237,6 +253,26 @@ impl<K> Options<K> {
 	pub fn hide_on_blur(mut self, enabled: bool) -> Self {
 		self.hide_on_blur = enabled;
 		self
+	}
+	/// Open where the window was last time, as given to [`Self::on_placement_exit`]. The size
+	/// follows the scale of the monitor. A position whose title bar would lie outside every
+	/// monitor is left to the system. Applies to the same windows as that callback.
+	pub fn restore(mut self, placement: Option<WindowPlacement>) -> Self {
+		self.restore = placement;
+		self
+	}
+	fn restored(&self, attr: WindowAttributes, events: &ActiveEventLoop) -> WindowAttributes {
+		let Some(p) = self.restore else { return attr };
+		let (w, h) = p.inner_size;
+		if w == 0 || h == 0 || !p.scale_factor.is_finite() || p.scale_factor <= 0. {
+			return attr;
+		}
+		let attr = attr.with_inner_size(PhysicalSize::new(w, h).to_logical::<f64>(p.scale_factor));
+		let monitors = events.available_monitors().map(|m| (m.position().into(), m.size().into()));
+		match p.outer_position.filter(|at| reachable(*at, w, monitors)) {
+			Some((x, y)) => attr.with_position(PhysicalPosition::new(x, y)),
+			None => attr,
+		}
 	}
 	/// Let the application widen this window to the left or right while it is open.
 	pub fn extension(mut self, extension: WindowExtension) -> Self {
@@ -281,7 +317,7 @@ pub struct Wake {
 	pub(crate) hide_on_blur: Arc<AtomicBool>,
 }
 impl Wake {
-	#[cfg(feature = "desktop")]
+	#[cfg(any(feature = "desktop", feature = "stage"))]
 	pub(crate) fn new(proxy: EventLoopProxy<()>, initially_visible: bool, hide_on_blur: bool) -> Self {
 		Self {
 			proxy,
@@ -579,6 +615,7 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 		if let Some(sz) = self.last_logical_size {
 			attr = attr.with_inner_size(sz);
 		} else {
+			attr = self.options.restored(attr, events);
 			self.options.extension.reset();
 		}
 		if attr.inner_size.is_none() {
@@ -1029,6 +1066,21 @@ mod tests {
 		};
 		assert_eq!(tracker.emit_once(&mut hook), Some(wayland));
 		assert_eq!(seen.borrow().as_slice(), &[expected, wayland]);
+	}
+
+	#[test]
+	fn a_window_returns_only_to_a_monitor_that_is_still_there() {
+		let one = [((0, 0), (1920, 1080))];
+		let two = [((0, 0), (1920, 1080)), ((-1280, 200), (1280, 1024))];
+		assert!(reachable((100, 100), 800, one));
+		assert!(reachable((-8, -8), 1936, one));
+		assert!(reachable((-700, 100), 800, one));
+		assert!(!reachable((-1000, 300), 800, one));
+		assert!(reachable((-1000, 300), 800, two));
+		assert!(!reachable((100, 1060), 800, one));
+		assert!(!reachable((100, -300), 800, one));
+		assert!(!reachable((i32::MAX, 0), u32::MAX, one));
+		assert!(!reachable((0, 0), 800, []));
 	}
 
 	#[test]

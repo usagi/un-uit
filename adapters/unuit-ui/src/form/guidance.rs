@@ -23,8 +23,13 @@ pub(super) struct Guide<K> {
 	pinned: Option<K>,
 	pub(super) hover: Option<K>,
 	notice: Option<(Severity, String)>,
+	/// The notice has its own line at the bottom edge.
+	band: bool,
 	button: Option<Bounds>,
 }
+/// Height of the notice, and the space above it in a band.
+const LINE: f32 = 34.;
+const GAP: f32 = 8.;
 impl<K: Copy + Eq> Form<K> {
 	fn guide_mut(&mut self) -> &mut Guide<K> {
 		self.guide.get_or_insert_with(|| {
@@ -33,6 +38,7 @@ impl<K: Copy + Eq> Form<K> {
 				pinned: None,
 				hover: None,
 				notice: None,
+				band: false,
 				button: None,
 			})
 		})
@@ -58,6 +64,31 @@ impl<K: Copy + Eq> Form<K> {
 	}
 	pub fn help_for(&self, id: K) -> Option<&Help> {
 		self.guide.as_ref()?.items.iter().find(|(k, _)| *k == id).map(|(_, h)| h)
+	}
+	/// Show notices in a band along the bottom edge of the whole area, below both panes of
+	/// a split and outside scrolling. Without this, a notice follows the content.
+	///
+	/// The band keeps its place while there is no notice, so nothing moves when one comes
+	/// or goes. The form then takes the full height of the area it is painted in.
+	///
+	/// ```
+	/// use unuit_ui::{Action, Form, Severity};
+	/// let mut form = Form::new([Action::new(1, "Send").build()]).unwrap();
+	/// form.notice_band(true);
+	/// form.notice(Severity::Success, "Connected");
+	/// ```
+	pub fn notice_band(&mut self, on: bool) {
+		if on || self.guide.is_some() {
+			self.guide_mut().band = on
+		}
+	}
+	/// Height that help and notices take from the area. Subtract it before calling
+	/// [`Form::scrollable`] with the rest.
+	pub fn reserved_height(&self) -> f32 {
+		self.guide_height()
+	}
+	pub(crate) fn has_band(&self) -> bool {
+		self.guide.as_ref().is_some_and(|g| g.band)
 	}
 	pub fn notice(&mut self, severity: Severity, text: impl Into<String>) {
 		self.guide_mut().notice = Some((severity, text.into()))
@@ -116,11 +147,18 @@ impl<K: Copy + Eq> Form<K> {
 	pub(super) fn guide_height(&self) -> f32 {
 		match self.guide.as_ref() {
 			None => 0.,
-			Some(g) if g.items.is_empty() => 38.,
+			Some(g) if g.items.is_empty() => {
+				if g.band {
+					LINE + GAP
+				} else {
+					38.
+				}
+			}
 			_ => 110.,
 		}
 	}
-	pub(super) fn draw_guide(&mut self, b: Bounds, style: PanelStyle<K>, s: &mut impl Surface) -> Result<(), Error> {
+	/// `b` follows the content, `line` takes the notice.
+	pub(super) fn draw_guide(&mut self, b: Bounds, line: Bounds, style: PanelStyle<K>, s: &mut impl Surface) -> Result<(), Error> {
 		let c = style.field.colors;
 		let target = self.help_target();
 		let button = target.map(|_| b.local(b.w - 64., 10., 64., 28.));
@@ -142,7 +180,6 @@ impl<K: Copy + Eq> Form<K> {
 			let msg = if open { &help.detail } else { &help.summary };
 			caption(s, b.local(0., 7., b.w - 76., 62.), msg, 14., c.text, true)?;
 		}
-		let line = b.local(0., b.h - 34., b.w, 34.);
 		if let Some((level, msg)) = self.current_notice() {
 			let (symbol, ink, fill) = match level {
 				Severity::Info => ("i", c.muted, c.fill),
@@ -151,8 +188,8 @@ impl<K: Copy + Eq> Form<K> {
 				Severity::Error => ("!", c.error, c.alert),
 			};
 			s.rect(line, 6., fill, 0.);
-			caption(s, line.local(10., 0., 20., 34.), symbol, 16., ink, false)?;
-			caption(s, line.local(34., 0., line.w - 40., 34.), msg, 14., ink, false)?;
+			caption(s, line.local(10., 0., 20., LINE), symbol, 16., ink, false)?;
+			caption(s, line.local(34., 0., line.w - 40., LINE), msg, 14., ink, false)?;
 		}
 		Ok(())
 	}

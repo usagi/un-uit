@@ -28,6 +28,7 @@
 //! | CPU 2D renderer adapter & OS font discovery | `canvas`, `system-fonts` | `software::Canvas`, `software::Fonts`, `software::Measure` |
 //! | Tier 2/3 gradients, glow & polygons (zero extra deps) | `expressive` | `software::Canvas::rect_radii_gradient`, `radial_gradient`, `PolyPoint` |
 //! | Cross-platform color emoji & flag/ZWJ ligatures | `color-emoji` | `software::Fonts::add_color_fallback`, `color_emoji_status` |
+//! | Screens that draw themselves: focus, sliders, scrolling, fields, copyable text | `stage` | `stage::Stage`, `stage::Frame` |
 //! | Localization catalogs (TOML optional) | `i18n`, `i18n-toml` | `i18n` |
 //!
 //! ## Single-line `Field` contract
@@ -70,6 +71,8 @@ pub mod scroll;
 pub mod settings;
 #[cfg(feature = "canvas")]
 pub mod software;
+#[cfg(feature = "stage")]
+pub mod stage;
 #[cfg(feature = "forms")]
 pub mod standard;
 #[cfg(feature = "forms")]

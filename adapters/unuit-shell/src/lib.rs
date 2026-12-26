@@ -9,6 +9,9 @@
 //! `Page`, `ReplyTo`, `WindowSpec::{dynamic_style, dynamic_hide_on_blur}`) and
 //! declarative [`app::App`] settings shell.
 //!
+//! Applications that draw their own screens use [`run_screen`] and [`Screen`] (`stage`
+//! feature). They need neither `Form` nor `desktop`.
+//!
 //! ## External type exposure policy (3.0)
 //!
 //! - Clipboard failures are exposed through the opaque [`ClipboardError`] type
@@ -34,6 +37,11 @@ pub use native::run_system;
 #[cfg(feature = "desktop")]
 pub use native::shell;
 pub use native::{Event, Finished, Host, Options, Response, Result, Wake, WindowExtension, WindowPlacement, WindowSide, run, run_dialogs};
+
+#[cfg(feature = "stage")]
+pub use native::{Cx, Post, Screen, run_screen};
+#[cfg(feature = "stage")]
+pub use unuit_ui::stage::{Frame, Signal, Stage};
 
 #[cfg(feature = "desktop")]
 pub mod app;

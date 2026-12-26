@@ -1798,7 +1798,7 @@ version = "2.0.0"
 
 [[package]]
 name = "unuit-canvas"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "ab_glyph_rasterizer",
  "harfrust 0.16.2",
@@ -1843,7 +1843,7 @@ dependencies = [
 
 [[package]]
 name = "unuit-shell"
-version = "4.0.0"
+version = "4.1.0"
 dependencies = [
  "softbuffer",
  "unuit",
@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "unuit-ui"
-version = "4.0.0"
+version = "4.1.0"
 dependencies = [
  "arboard",
  "toml",

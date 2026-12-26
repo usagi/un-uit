@@ -71,6 +71,7 @@ impl Book {
 		.unwrap();
 		f.split(Split::new(NAME, [248., 240.], Width::Ratio(0.53)).unwrap()).unwrap();
 		f.auto_text(3);
+		f.notice_band(true);
 		f.focus_on(LIST);
 		f
 	}
@@ -133,6 +134,12 @@ fn main() -> native::Result<()> {
 					STAR => {
 						book.stars[item] = !book.stars[item];
 						root.set_choice_label(LIST, item as u32, book.label(item)).unwrap();
+						let done = if book.stars[item] {
+							"に加えました"
+						} else {
+							"から外しました"
+						};
+						root.notice(Severity::Success, format!("「{}」をお気に入り{done}", book.titles[item]));
 					}
 					EDIT => {
 						root.focus_on(NAME);

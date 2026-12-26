@@ -630,8 +630,11 @@ impl<K: Copy + Eq> Form<K> {
 				return Err(PaintError::Layout(LayoutError::InvalidBounds));
 			}
 			let height = self.paint_body(Bounds { h: area.h - extra, ..area }, style, s, place)?;
-			self.draw_guide(area.local(0., height, area.w, extra), style, s)?;
-			return Ok(height + extra);
+			let band = self.has_band();
+			let total = if band { area.h } else { height + extra };
+			let line = area.local(0., total - 34., area.w, 34.);
+			self.draw_guide(area.local(0., height, area.w, extra), line, style, s)?;
+			return Ok(total);
 		}
 		self.paint_body(area, style, s, place)
 	}

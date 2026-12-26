@@ -90,6 +90,10 @@ impl<K: Copy + Eq> Form<K> {
 		if self.panel.is_some() {
 			b.w -= 12.;
 		}
+		#[cfg(feature = "routing")]
+		if self.has_band() {
+			b.h = (b.h - self.reserved_height()).max(0.);
+		}
 		self.split?.layout(b)
 	}
 }

@@ -76,7 +76,9 @@ pub(super) struct Input<'a, K> {
 }
 impl<K: Copy + Eq> Pane<K> {
 	fn paint(&mut self, b: Bounds, s: &mut impl Surface<Text = Arc<Run>>) -> Result<()> {
-		self.form.scrollable(b.h).map_err(|e| format!("pane size: {e:?}"))?;
+		self.form
+			.scrollable(b.h - self.form.reserved_height())
+			.map_err(|e| format!("pane size: {e:?}"))?;
 		self.host.paint(&mut self.form, b, s).map_err(|e| format!("pane layout: {e:?}"))?;
 		#[cfg(feature = "live")]
 		{
@@ -836,6 +838,18 @@ mod tests {
 		assert_eq!(field.value(), "");
 		field.redo();
 		assert_eq!(field.value(), "検索語");
+	}
+	#[test]
+	fn a_notice_fits_inside_a_pane() {
+		let mut d = Deck::default();
+		d.push(2, buttons(&[1, 2, 3, 4]));
+		let mut fonts = Fonts::system().unwrap();
+		for band in [false, true] {
+			let f = d.edit(2).unwrap();
+			f.notice_band(band);
+			f.notice(unuit_ui::Severity::Info, "");
+			d.items[0].paint(area(0., 0., 200., 120.), &mut fonts.measure()).unwrap();
+		}
 	}
 	#[test]
 	fn order_skips_hidden_and_disabled_and_restores_owner() {
