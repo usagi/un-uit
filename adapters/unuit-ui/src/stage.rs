@@ -476,6 +476,7 @@ pub struct Stage<A> {
 	below: Option<A>,
 	caret: Option<[f32; 3]>,
 	ime: ImeAnchor,
+	ime_enter: crate::ImeEnter,
 	ime_for: Option<A>,
 	icon: CursorIcon,
 	again: Option<Instant>,
@@ -508,6 +509,7 @@ impl<A: Copy + PartialEq> Stage<A> {
 			below: None,
 			caret: None,
 			ime: ImeAnchor::default(),
+			ime_enter: crate::ImeEnter::default(),
 			ime_for: None,
 			icon: CursorIcon::Default,
 			again: None,
@@ -621,11 +623,9 @@ impl<A: Copy + PartialEq> Stage<A> {
 		})?;
 		self.finish(Ending::Leave);
 		self.state.pick = None;
-		self.state.edit = Some(Edit {
-			act,
-			field: Field::new(editor, 64),
-			scroll: 0.,
-		});
+		let mut field = Field::new(editor, 64);
+		field.set_ime_enter(self.ime_enter);
+		self.state.edit = Some(Edit { act, field, scroll: 0. });
 		self.state.turn += 1;
 		Ok(())
 	}
@@ -954,7 +954,47 @@ impl<A: Copy + PartialEq> Stage<A> {
 		}
 		Reaction { redraw: true, used: true }
 	}
+	/// Shortcut context for the canvas. Consult this after giving the field
+	/// first refusal via [`Self::event`]. Never dispatch a used key twice.
+	#[cfg(feature = "controls")]
+	pub fn typing(&self) -> crate::controls::Typing {
+		use crate::controls::Typing;
+		match &self.state.edit {
+			None => Typing::No,
+			Some(edit) if edit.field.composing() => Typing::Composing,
+			Some(_) => Typing::Field,
+		}
+	}
+	/// Configure confirmation delivery for the current and subsequent fields.
+	pub fn set_ime_enter(&mut self, delivery: crate::ImeEnter) {
+		self.ime_enter = delivery;
+		if let Some(edit) = &mut self.state.edit {
+			edit.field.set_ime_enter(delivery);
+		}
+	}
+	/// Use instead of [`Self::event`] for IME events when native focus can
+	/// change before winit reports it. Check focus at delivery on the UI
+	/// thread (e.g. GetFocus on Windows). A late commit must not edit the draft.
+	pub fn ime(&mut self, ime: &winit::event::Ime, has_keyboard_focus: bool) -> Reaction {
+		let reaction = self.receive_ime(ime, has_keyboard_focus);
+		self.state.turn += u64::from(reaction.redraw);
+		reaction
+	}
+	fn receive_ime(&mut self, ime: &winit::event::Ime, focused: bool) -> Reaction {
+		let Some(e) = &mut self.state.edit else {
+			return Reaction::default();
+		};
+		if !focused || !self.state.active {
+			let redraw = e.field.composing();
+			e.field.blur();
+			self.ime.reset();
+			return Reaction { redraw, used: true };
+		}
+		let reply = e.field.ime(ime).map_err(Failure::<()>::Input);
+		self.answered(reply, false)
+	}
 	/// Handle one window event. `scale` is the window's scale factor.
+	/// See [`Self::ime`] for hosts that can check native focus.
 	/// Keys that a field does not take come back with `used: false`.
 	pub fn event<C: Clipboard>(&mut self, event: &WindowEvent, scale: f64, clipboard: &mut C) -> Reaction {
 		let reaction = self.react(event, scale, clipboard);
@@ -1001,6 +1041,11 @@ impl<A: Copy + PartialEq> Stage<A> {
 			WindowEvent::Focused(active) => {
 				self.state.active = *active;
 				if !active {
+					self.mods = ModifiersState::empty();
+					self.ime.reset();
+					if let Some(edit) = &mut self.state.edit {
+						edit.field.blur();
+					}
 					self.state.pointer.cancel();
 					self.dragging = false;
 					self.let_go();
@@ -1031,13 +1076,10 @@ impl<A: Copy + PartialEq> Stage<A> {
 					used: true,
 				}
 			}
-			WindowEvent::Ime(ime) => {
-				let Some(e) = &mut self.state.edit else {
-					return Reaction::default();
-				};
-				let reply = e.field.ime(ime).map_err(Failure::<()>::Input);
-				self.answered(reply, false)
-			}
+			WindowEvent::Ime(ime) => self.receive_ime(ime, true),
+			WindowEvent::KeyboardInput { is_synthetic: true, .. } => quiet,
+			WindowEvent::KeyboardInput { .. } if !self.state.active => quiet,
+			WindowEvent::KeyboardInput { event, .. } if event.repeat && event.logical_key == Key::Named(NamedKey::Escape) => quiet,
 			WindowEvent::KeyboardInput { event, .. } => {
 				let tab = event.logical_key == Key::Named(NamedKey::Tab);
 				let composing = self.state.edit.as_ref().is_some_and(|e| e.field.composing());
@@ -1428,6 +1470,36 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn focus_loss_preserves_draft_and_history_even_before_the_focus_event() {
+		for native_first in [true, false] {
+			let mut r = Rig::new();
+			r.stage.edit(Name, "old").unwrap();
+			r.send(WindowEvent::Ime(Ime::Commit("配信".into())));
+			r.took();
+			r.send(WindowEvent::Ime(Ime::Preedit("はいしん".into(), None)));
+			#[cfg(feature = "controls")]
+			assert_eq!(r.stage.typing(), crate::controls::Typing::Composing);
+			if !native_first {
+				r.send(WindowEvent::Focused(false));
+			}
+			for event in [Ime::Preedit(String::new(), None), Ime::Commit("はいしん".into()), Ime::Disabled] {
+				if native_first {
+					assert!(r.stage.ime(&event, false).used);
+				} else {
+					assert!(r.send(WindowEvent::Ime(event)).used);
+				}
+			}
+			r.send(WindowEvent::Focused(true));
+			assert_eq!(r.took(), []);
+			assert_eq!(r.stage.editing(), Some((Name, "配信")));
+			let field = &mut r.stage.state.edit.as_mut().unwrap().field;
+			assert_eq!(field.undo(), Reply::Changed);
+			assert_eq!(field.value(), "old");
+			assert_eq!(field.redo(), Reply::Changed);
+			assert_eq!(field.value(), "配信");
+		}
+	}
 	#[test]
 	fn losing_the_window_focus_lets_go() {
 		let mut r = Rig::new();

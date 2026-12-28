@@ -36,6 +36,15 @@ pub struct DialogHost<K, T> {
 	revision: u64,
 	reset_ime: bool,
 }
+/// A modal action never falls through to a background command. A dismissal
+/// request leaves the draft intact until the host explicitly closes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Routed<K> {
+	Root(Outcome<K>),
+	Modal { dialog: K, outcome: Outcome<K> },
+	Dismiss(K),
+}
 impl<K, T> Default for DialogHost<K, T> {
 	fn default() -> Self {
 		Self {
@@ -61,6 +70,30 @@ fn dialog_bounds<K: Copy + Eq>(d: &Dialog<K>, b: Bounds, style: Style) -> Result
 	Ok(b.local((b.w - w) * 0.5, ((b.h - h) * 0.5).max(0.), w, h))
 }
 impl<K: Copy + Eq, T: Prepared> DialogHost<K, T> {
+	/// Route a semantic operation only to the front scope. IDs refer to that
+	/// scope. For delayed commands also check [`Self::revision`] before routing.
+	pub fn intent(&mut self, root: &mut Form<K>, intent: crate::Intent<K>) -> Routed<K> {
+		if let Some(top) = self.stack.last_mut() {
+			let mut outcome = top.form.intent(intent);
+			if outcome == Outcome::Forward {
+				if intent == crate::Intent::Escape {
+					return Routed::Dismiss(top.id);
+				}
+				outcome = Outcome::Consumed;
+			}
+			return Routed::Modal { dialog: top.id, outcome };
+		}
+		#[cfg(feature = "workspace")]
+		if let Some(w) = &mut self.workspace
+			&& w.owns_keys()
+		{
+			if intent == crate::Intent::Escape {
+				w.cancel();
+			}
+			return Routed::Root(Outcome::Consumed);
+		}
+		Routed::Root(root.intent(intent))
+	}
 	#[cfg(feature = "workspace")]
 	pub fn install(&mut self, w: crate::workspace::Workspace<K>) {
 		self.workspace = Some(Box::new(w));

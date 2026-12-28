@@ -23,6 +23,8 @@ pub(super) struct Guide<K> {
 	pinned: Option<K>,
 	pub(super) hover: Option<K>,
 	notice: Option<(Severity, String)>,
+	explaining: Option<K>,
+	reasons: Vec<(K, std::borrow::Cow<'static, str>)>,
 	/// The notice has its own line at the bottom edge.
 	band: bool,
 	button: Option<Bounds>,
@@ -38,6 +40,8 @@ impl<K: Copy + Eq> Form<K> {
 				pinned: None,
 				hover: None,
 				notice: None,
+				explaining: None,
+				reasons: Vec::new(),
 				band: false,
 				button: None,
 			})
@@ -91,15 +95,61 @@ impl<K: Copy + Eq> Form<K> {
 		self.guide.as_ref().is_some_and(|g| g.band)
 	}
 	pub fn notice(&mut self, severity: Severity, text: impl Into<String>) {
-		self.guide_mut().notice = Some((severity, text.into()))
+		let g = self.guide_mut();
+		g.explaining = None;
+		g.notice = Some((severity, text.into()))
 	}
 	pub fn clear_notice(&mut self) {
 		if let Some(g) = &mut self.guide {
+			g.explaining = None;
 			g.notice = None
 		}
 	}
 	pub fn current_notice(&self) -> Option<(Severity, &str)> {
-		self.guide.as_ref()?.notice.as_ref().map(|(s, t)| (*s, t.as_str()))
+		let g = self.guide.as_ref()?;
+		let normal = g.notice.as_ref().map(|(s, t)| (*s, t.as_str()));
+		if matches!(normal, Some((Severity::Error | Severity::Warning, _))) {
+			return normal;
+		}
+		g.explaining
+			.and_then(|id| self.command_reason(id))
+			.map(|why| (Severity::Info, why))
+			.or(normal)
+	}
+	/// Show the current catalog reason without stealing focus or replacing warnings.
+	/// Clearing the gate restores the product's previous notice.
+	pub fn explain_command(&mut self, id: K) -> bool {
+		if self.command_reason(id).is_none() {
+			return false;
+		}
+		self.guide_mut().explaining = Some(id);
+		true
+	}
+	/// Latest synchronized reason, also for a command without a visible button.
+	pub fn command_reason(&self, id: K) -> Option<&str> {
+		self.guide.as_ref()?.reasons.iter().find(|r| r.0 == id).map(|r| r.1.as_ref())
+	}
+	pub(super) fn clear_reason(&mut self, id: K) {
+		if let Some(g) = &mut self.guide {
+			if g.explaining == Some(id) {
+				g.explaining = None
+			}
+			g.reasons.retain(|r| r.0 != id);
+		}
+	}
+	pub(crate) fn sync_reason(&mut self, id: K, state: &crate::commands::State) {
+		use crate::commands::State;
+		match state {
+			State::Ready => self.clear_reason(id),
+			State::Running(t) | State::Disabled(t) => {
+				let g = self.guide_mut();
+				if let Some(r) = g.reasons.iter_mut().find(|r| r.0 == id) {
+					r.1.clone_from(t)
+				} else {
+					g.reasons.push((id, t.clone()));
+				}
+			}
+		}
 	}
 	pub fn help_target(&self) -> Option<K> {
 		let g = self.guide.as_ref()?;

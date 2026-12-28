@@ -84,7 +84,7 @@ impl Node {
 			PathList => format!(
 				"Control::list({id}, [Choice::new(1, {label:?}), Choice::new(2, \"標準\")], Some({value}), 2).unwrap().middle_ellipsis()"
 			),
-			Search | CaptionInput => format!(
+			Text | Search | CaptionInput => format!(
 				"Input::new({id}, {:?}).initial(Editor::new({label:?}.into()).unwrap()).history(32).build()",
 				self.input_label
 			),
@@ -129,10 +129,6 @@ impl Node {
 				"Control::{}({id}, [Choice::new(1, {label:?}), Choice::new(2, \"標準\")], Some({value}){}).unwrap()",
 				if self.kind == Radio { "radio" } else { "list" },
 				if self.kind == List { ", 2" } else { "" }
-			),
-			Text => format!(
-				"Input::new({id}, {:?}).initial(Editor::new({label:?}.into()).unwrap()).build()",
-				self.input_label
 			),
 			Slider | Numeric => format!(
 				"Control::number({id}, {label:?}, Number::new(0, {}, 1, {value}, Unit::new(\"%\", 1, 0).unwrap()).unwrap(){})",

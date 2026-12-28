@@ -204,7 +204,10 @@ fn reachable((x, y): (i32, i32), width: u32, monitors: impl IntoIterator<Item = 
 	})
 }
 
+type ModalKeys<K> = fn(K, &winit::keyboard::Key, ModifiersState) -> bool;
+
 pub struct Options<K> {
+	modal_keys: Option<ModalKeys<K>>,
 	pub attributes: WindowAttributes,
 	/// Minimum content width, in logical pixels. Height follows the declarations.
 	pub width: u32,
@@ -235,7 +238,19 @@ impl<K> Options<K> {
 			restore: None,
 			window_created: None,
 			visibility_changed: None,
+			modal_keys: None,
 		}
+	}
+	/// Allow additional unhandled keys from the top dialog to reach
+	/// Event::Shortcut. By default only plain Escape requests cancellation.
+	/// Match the dialog ID before enabling dialog-specific navigation.
+	pub fn modal_shortcuts(mut self, allow: ModalKeys<K>) -> Self {
+		self.modal_keys = Some(allow);
+		self
+	}
+	fn permits_modal(&self, id: K, key: &winit::keyboard::Key, mods: ModifiersState) -> bool {
+		(mods.is_empty() && *key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape))
+			|| self.modal_keys.is_some_and(|allow| allow(id, key, mods))
 	}
 	/// Register a callback invoked once on window exit or suspension with the last
 	/// non-minimized window placement. Does not fire during interactive moves or resizes.
@@ -411,6 +426,68 @@ pub struct Finished<R> {
 	pub placement: Option<WindowPlacement>,
 }
 pub type Host<K> = DialogHost<K, Arc<Run>>;
+/// Single-window integration-test host. Each event, including wakeups, is
+/// sampled after the application hook returns. Activate IDs are stimuli. The
+/// hook may replace or clear the stimulus and update the page and scope.
+/// Keep the fixture isolated: recording does not suppress business actions.
+#[cfg(feature = "live")]
+pub struct Observed<A> {
+	pub window: u32,
+	pub page: u32,
+	pub scope: u32,
+	pub action: Option<u32>,
+	pub commands: unuit_ui::commands::Catalog<u32, A>,
+}
+#[cfg(feature = "live")]
+impl<A> Observed<A> {
+	pub fn new(window: u32, page: u32, scope: u32, commands: unuit_ui::commands::Catalog<u32, A>) -> Self {
+		Self {
+			window,
+			page,
+			scope,
+			commands,
+			action: None,
+		}
+	}
+	/// Use a custom Form::observe_commands call to assign product reason codes.
+	/// This convenience route retains states only. A failed sample aborts the run.
+	pub fn run<R>(
+		&mut self,
+		observer: unuit_workbench::observe::Observer,
+		options: Options<u32>,
+		form: &mut Form<u32>,
+		fonts: &mut Fonts,
+		mut hook: impl FnMut(&mut Self, &mut Form<u32>, Event<'_, u32>) -> Response<R>,
+	) -> Result<Finished<R>> {
+		let mut link = observer;
+		let result = run(options, form, fonts, |f, event| {
+			self.action = if let Event::Input(Outcome::Activate(id)) = &event {
+				Some(*id)
+			} else {
+				None
+			};
+			let response = hook(self, f, event);
+			let sample = f
+				.observe_commands(self.window, self.page, self.scope, &self.commands, |_| 0)
+				.and_then(|s| link.sample(self.action, s));
+			if let Err(e) = sample {
+				return Response::Exit(Err(e));
+			}
+			match response {
+				Response::Exit(value) => Response::Exit(Ok(value)),
+				Response::Keep => Response::Keep,
+				Response::Redraw => Response::Redraw,
+			}
+		})?;
+		let value = result.value.transpose()?;
+		link.finish()?;
+		Ok(Finished {
+			value,
+			frames: result.frames,
+			placement: result.placement,
+		})
+	}
+}
 /// Launch with system fonts (`system-fonts` feature).
 /// Use [run] for your own fonts or [unuit_ui::routing::Router] in an existing loop.
 ///
@@ -883,9 +960,11 @@ impl<K: Copy + Eq, R, F: FnMut(&mut Form<K>, &mut Host<K>, Event<'_, K>) -> Resp
 				.map_err(|e| format!("Form layout: {e:?}"))?;
 			self.dirty = false;
 		}
-		let result = self
-			.router
-			.event_with(self.form, &event, z, window.has_focus(), self.clip, |_| true);
+		let modal = self.router.top().map(|d| d.id);
+		let mods = self.router.router.modifiers();
+		let result = self.router.event_with(self.form, &event, z, window.has_focus(), self.clip, |key| {
+			modal.is_some_and(|id| self.options.permits_modal(id, &key.logical_key, mods))
+		});
 		match result {
 			Ok(d) => match d.outcome {
 				Outcome::Forward => {
@@ -1214,4 +1293,17 @@ mod tests {
 		flag.store(false, Ordering::Release);
 		assert!(!should_hide_on_blur(flag.load(Ordering::Acquire), true, true));
 	}
+}
+
+#[test]
+fn modal_keys_are_explicit_and_local() {
+	use winit::keyboard::{Key, NamedKey::*};
+	let opts = Options::new("Test", 300);
+	let plain = ModifiersState::empty();
+	assert!(opts.permits_modal(1, &Key::Named(Escape), plain));
+	assert!(!opts.permits_modal(1, &Key::Named(Enter), plain));
+	assert!(!opts.permits_modal(1, &Key::Character("z".into()), ModifiersState::CONTROL));
+	let opts = opts.modal_shortcuts(|id, k, m| id == 2 && m.is_empty() && *k == Key::Named(ArrowDown));
+	assert!(!opts.permits_modal(1, &Key::Named(ArrowDown), plain));
+	assert!(opts.permits_modal(2, &Key::Named(ArrowDown), plain));
 }

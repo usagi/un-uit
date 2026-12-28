@@ -152,7 +152,8 @@ fn main() -> native::Result<()> {
 	let mut search = None::<Palette<Id, Id>>;
 	let mut last_query = String::new();
 	let mut pending = None::<(Id, Chord, Id)>;
-	let mut options = Options::new("UNUIT - Studio", 550);
+	let mut options = Options::new("UNUIT - Studio", 550)
+		.modal_shortcuts(|id, key, mods| id == 60 && mods.is_empty() && matches!(key, W::Named(N::ArrowUp | N::ArrowDown)));
 	options.attributes = options.attributes.with_inner_size(LogicalSize::new(690., 520.));
 	native::run_dialogs(options, &mut root, &mut fonts, |root, host, event| {
 		let out = match event {
@@ -321,6 +322,35 @@ fn main() -> native::Result<()> {
 					}
 				};
 				root.cancel_recording();
+				let mut warning = None;
+				if let Some(key) = &next {
+					use keymap::Conflict;
+					let mut routes = host.workspace().unwrap().shortcut_routes();
+					routes.text_input = true;
+					for conflict in keys.diagnose(id, key, routes, keymap::named_key).unwrap() {
+						match conflict {
+							Conflict::WorkspaceNavigation | Conflict::FocusTraversal | Conflict::TabSwitch | Conflict::MenuBar => {
+								root.notice(
+									Severity::Warning,
+									format!("{key} は画面内の移動やメニューに使用中です。別のキーを選んでください"),
+								);
+								return Response::Redraw;
+							}
+							Conflict::Layout(other) => {
+								root.notice(
+									Severity::Warning,
+									format!("{key} は現在の配列で「{}」と重なります", commands.get(other).unwrap().label),
+								);
+								return Response::Redraw;
+							}
+							Conflict::WhileEditing => warning = Some("入力欄の編集中は文字編集が優先されます"),
+							Conflict::SameKey(_) => {
+								warning.get_or_insert("同じキーを異なる修飾キーで使用しています");
+							}
+							_ => continue,
+						};
+					}
+				}
 				match keys.stage(id, next.clone(), &[]) {
 					Err(ShortcutError::Duplicate(old)) => {
 						let key = next.unwrap();
@@ -337,7 +367,11 @@ fn main() -> native::Result<()> {
 					Err(_) => root.notice(Severity::Warning, "予約キーは割り当てられません"),
 					Ok(()) => {
 						draw_keys(root, host, &keys);
-						root.notice(Severity::Info, "保存すると割当が変わります")
+						if let Some(why) = warning {
+							root.notice(Severity::Warning, why)
+						} else {
+							root.notice(Severity::Info, "保存すると割当が変わります")
+						}
 					}
 				}
 			}

@@ -8,9 +8,71 @@ use crate::{
 use unuit::Bounds;
 use winit::{
 	event::{MouseButton, MouseScrollDelta, WindowEvent},
-	keyboard::ModifiersState,
+	keyboard::{KeyCode, ModifiersState, PhysicalKey},
 	window::Window,
 };
+
+/// An opt-in, window-local exception for dedicated, one-way actions such as
+/// muting transmission. Never bind toggles, resume or destructive actions.
+/// Call [`Self::event`] before modal dispatch, including on release and blur.
+/// The product must still validate the action at execution time.
+pub struct PriorityKeys<K> {
+	keys: Vec<(KeyCode, ModifiersState, K, Option<bool>)>,
+	mods: ModifiersState,
+}
+impl<K: Copy> PriorityKeys<K> {
+	/// Exact physical key and modifier matches. One binding per physical key.
+	pub fn new(keys: impl IntoIterator<Item = (KeyCode, ModifiersState, K)>) -> Result<Self, KeyCode> {
+		let mut this = Self {
+			keys: Vec::new(),
+			mods: ModifiersState::empty(),
+		};
+		for (key, mods, id) in keys {
+			if this.keys.iter().any(|b| b.0 == key) {
+				return Err(key);
+			}
+			this.keys.push((key, mods, id, None));
+		}
+		Ok(this)
+	}
+	/// Forward is the only result that should reach the ordinary input route.
+	#[must_use]
+	pub fn event(&mut self, event: &WindowEvent) -> Outcome<K> {
+		match event {
+			WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+			WindowEvent::Focused(false) => {
+				self.mods = ModifiersState::empty();
+				for binding in &mut self.keys {
+					binding.3 = None;
+				}
+			}
+			WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+				if let PhysicalKey::Code(code) = event.physical_key {
+					return self.edge(code, event.state.is_pressed(), event.repeat, *is_synthetic);
+				}
+			}
+			_ => {}
+		}
+		Outcome::Forward
+	}
+	fn edge(&mut self, key: KeyCode, down: bool, repeat: bool, synthetic: bool) -> Outcome<K> {
+		let Some((_, mods, id, held)) = self.keys.iter_mut().find(|b| b.0 == key) else {
+			return Outcome::Forward;
+		};
+		// Ownership is fixed on press even if modifiers change before release.
+		let owned = *mods == self.mods;
+		let first = held.is_none();
+		let consume = held.unwrap_or(owned);
+		*held = down.then_some(consume);
+		if !consume {
+			return Outcome::Forward;
+		}
+		if !first || !down || repeat || synthetic {
+			return Outcome::Consumed;
+		}
+		Outcome::Activate(*id)
+	}
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dispatch<K> {
@@ -212,6 +274,14 @@ impl<K: Copy + Eq, T: Prepared> Router<K, T> {
 			outcome: Outcome::Consumed,
 			redraw: true,
 		};
+		// Holding Escape must never step through several layers.
+		if let KeyboardInput { event, .. } = event
+			&& event.repeat
+			&& event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+		{
+			out.redraw = false;
+			return Ok(out);
+		}
 		#[cfg(feature = "routing")]
 		if let KeyboardInput { event, .. } = event
 			&& self.recorded == Some(event.physical_key)
@@ -697,4 +767,22 @@ impl<K: Copy + Eq, T: Prepared> Router<K, T> {
 		}
 		Ok(out)
 	}
+}
+
+#[test]
+fn priority_key_owns_both_edges_without_repeat() {
+	let key = KeyCode::F9;
+	let mut p = PriorityKeys::new([(key, ModifiersState::CONTROL, 1)]).unwrap();
+	assert_eq!(p.edge(key, true, false, false), Outcome::Forward);
+	p.mods = ModifiersState::CONTROL;
+	assert_eq!(p.edge(key, false, false, false), Outcome::Forward);
+	assert_eq!(p.edge(key, true, false, false), Outcome::Activate(1));
+	p.mods = ModifiersState::empty();
+	assert_eq!(p.edge(key, true, true, false), Outcome::Consumed);
+	assert_eq!(p.edge(key, false, false, false), Outcome::Consumed);
+	assert_eq!(p.edge(key, true, false, false), Outcome::Forward);
+	assert_eq!(p.event(&WindowEvent::Focused(false)), Outcome::Forward);
+	p.mods = ModifiersState::CONTROL;
+	assert_eq!(p.edge(key, true, false, true), Outcome::Consumed);
+	assert_eq!(p.edge(key, false, false, false), Outcome::Consumed);
 }

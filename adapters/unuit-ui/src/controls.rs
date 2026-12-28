@@ -14,15 +14,6 @@ fn held(input: Input, mods: Mods) -> Option<Input> {
 	};
 	(!other).then_some(input.held(main, mods.shift_key(), mods.alt_key()))
 }
-/// The key's place in the US layout, for layouts without Latin letters.
-fn latin(code: KeyCode) -> Option<char> {
-	use KeyCode::*;
-	let codes = [
-		KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV,
-		KeyW, KeyX, KeyY, KeyZ,
-	];
-	codes.iter().position(|c| *c == code).map(|i| (b'a' + i as u8) as char)
-}
 const F: [(NamedKey, KeyCode); 12] = [
 	(NamedKey::F1, KeyCode::F1),
 	(NamedKey::F2, KeyCode::F2),
@@ -40,16 +31,7 @@ const F: [(NamedKey, KeyCode); 12] = [
 /// A key press. Letters go by what the layout prints, so Ctrl+Z is the key marked Z.
 pub fn key(logical: &Logical, physical: PhysicalKey, mods: Mods) -> Option<Input> {
 	let key = match logical {
-		Logical::Character(s) => {
-			let mut chars = s.chars();
-			let c = chars.next().filter(|_| chars.next().is_none())?;
-			if c.is_ascii_graphic() {
-				Key::Char(c.to_ascii_lowercase())
-			} else {
-				let PhysicalKey::Code(code) = physical else { return None };
-				Key::Char(latin(code)?)
-			}
-		}
+		Logical::Character(s) => Key::Char(crate::host::shortcut_letter(s, physical)?),
 		Logical::Named(NamedKey::Escape) => Key::Escape,
 		Logical::Named(n) => Key::F(F.iter().position(|f| f.0 == *n)? as u8 + 1),
 		_ => return None,

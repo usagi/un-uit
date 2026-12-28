@@ -454,6 +454,7 @@ impl<S: Screen> Host<'_, S> {
 			}
 			ModifiersChanged(m) => self.mods = m.state(),
 			Focused(true) if self.shown => self.focused = true,
+			Focused(false) => self.mods = ModifiersState::empty(),
 			_ => {}
 		}
 		if !self.shown && !should_process_hidden_event(event) {
@@ -463,7 +464,10 @@ impl<S: Screen> Host<'_, S> {
 		if events.exiting() || kept && !matches!(event, Resized(_) | ScaleFactorChanged { .. } | Focused(_) | ModifiersChanged(_)) {
 			return Ok(());
 		}
-		let reaction = self.stage.event(event, scale, &mut self.clip);
+		let reaction = match event {
+			Ime(ime) => self.stage.ime(ime, self.output.as_ref().is_some_and(|o| o.window.has_focus())),
+			_ => self.stage.event(event, scale, &mut self.clip),
+		};
 		self.tell(events, reaction.redraw, |_, _| ());
 		if let KeyboardInput {
 			event,

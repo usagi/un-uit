@@ -874,11 +874,74 @@ impl<S, K: Copy + Eq + std::fmt::Debug> WindowSpec<S, K> {
 }
 type PaneOwner<S, K> = fn(&S, K) -> K;
 pub struct Desktop<S, K> {
+	#[cfg(feature = "live")]
+	capture: Option<Capture<S, K>>,
 	model: S,
 	windows: Vec<WindowSpec<S, K>>,
 	fonts: Option<Fonts>,
 	dock: Option<dock_ui::Host<S, K>>,
 	movable: Vec<(K, PaneOwner<S, K>)>,
+}
+
+#[cfg(feature = "live")]
+type Capture<S, K> = Box<dyn FnMut(&S, &mut [WindowSpec<S, K>], Option<(K, K)>) -> Result<()>>;
+
+#[cfg(feature = "live")]
+impl<S> Desktop<S, u32> {
+	/// Observe visible interactive windows on the event loop. The callback
+	/// receives the originating activation before navigation, then changed states.
+	/// Passive windows are omitted. Gate MAX-1 encodes lifetime (running) or
+	/// retirement (disabled). MAX-2 and MAX-3 identify modal and pane scopes.
+	/// Supply only test-safe IDs. Use the model to add product guards if needed.
+	pub fn observe(mut self, mut emit: impl FnMut(&S, Option<u32>, unuit_workbench::observe::Snapshot) -> Result<()> + 'static) -> Self {
+		use unuit_workbench::observe::{Gate, Snapshot};
+		let mut previous = std::collections::BTreeMap::<u32, Snapshot>::new();
+		self.capture = Some(Box::new(move |model, windows, action| {
+			for w in windows {
+				if w.passive {
+					continue;
+				}
+				let id = w.id;
+				let epoch = u32::try_from(w.generation)?;
+				let j = w.index();
+				let p = &mut w.pages[j];
+				let state = if w.visible && w.present.shown {
+					let pane = p.panes.id();
+					let modal = w.host.top().map(|m| m.id);
+					let form = w.host.active(p.panes.active_mut(&mut p.form));
+					let mut frame = form.observation(id, p.id, modal.or(pane).unwrap_or(0))?;
+					if frame.gates.iter().any(|(k, _)| (u32::MAX - 3..u32::MAX).contains(k)) {
+						return Err("reserved desktop observation ID".into());
+					}
+					frame.gates.push((u32::MAX - 1, Gate::Running(epoch)));
+					if let Some(k) = modal {
+						frame.gates.push((u32::MAX - 2, Gate::Running(k)));
+					} else if let Some(k) = pane {
+						frame.gates.push((u32::MAX - 3, Gate::Running(k)));
+					}
+					frame.gates.sort_unstable_by_key(|e| e.0);
+					frame
+				} else {
+					if !previous.contains_key(&id) {
+						continue;
+					}
+					Snapshot {
+						window: id,
+						page: p.id,
+						focus: None,
+						gates: vec![(u32::MAX - 1, Gate::Disabled(epoch))],
+					}
+				};
+				let stimulus = action.filter(|(win, _)| *win == id).map(|(_, key)| key);
+				if stimulus.is_some() || previous.get(&id) != Some(&state) {
+					emit(model, stimulus, state.clone())?;
+					previous.insert(id, state);
+				}
+			}
+			Ok(())
+		}));
+		self
+	}
 }
 impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 	pub fn new(model: S, main: WindowSpec<S, K>) -> Self {
@@ -888,6 +951,8 @@ impl<S, K: Copy + Eq + std::fmt::Debug> Desktop<S, K> {
 			fonts: None,
 			dock: None,
 			movable: vec![],
+			#[cfg(feature = "live")]
+			capture: None,
 		}
 	}
 	pub fn with_fonts(mut self, fonts: Fonts) -> Self {
@@ -1487,6 +1552,13 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 		Ok(())
 	}
 	fn react(&mut self, events: &ActiveEventLoop, i: usize, s: Signal<K, M>) -> Result<()> {
+		#[cfg(feature = "live")]
+		if let Signal::Input(Outcome::Activate(k)) = &s
+			&& let Some(capture) = &mut self.desktop.capture
+		{
+			let id = self.desktop.windows[i].id;
+			capture(&self.desktop.model, &mut self.desktop.windows, Some((id, *k)))?;
+		}
 		let w = &mut self.desktop.windows[i];
 		let reply = ReplyTo {
 			pane: if matches!(s, Signal::Input(_)) {
@@ -1654,6 +1726,10 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 				self.sync_primary_visibility();
 			}
 			Effect::Quit => events.exit(),
+		}
+		#[cfg(feature = "live")]
+		if let Some(capture) = &mut self.desktop.capture {
+			capture(&self.desktop.model, &mut self.desktop.windows, None)?;
 		}
 		Ok(())
 	}
@@ -1854,6 +1930,12 @@ impl<S, K: Copy + Eq + std::fmt::Debug, M, F: FnMut(&mut Desktop<S, K>, usize, S
 	}
 	#[cfg(feature = "data")]
 	fn about_to_wait(&mut self, e: &ActiveEventLoop) {
+		#[cfg(feature = "live")]
+		if let Some(capture) = &mut self.desktop.capture
+			&& let Err(err) = capture(&self.desktop.model, &mut self.desktop.windows, None)
+		{
+			return self.fail(e, err);
+		}
 		let mut next = None;
 		for w in &mut self.desktop.windows {
 			// An effect other than Changed does not arrange the page.

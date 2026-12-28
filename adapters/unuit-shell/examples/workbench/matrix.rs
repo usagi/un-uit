@@ -104,6 +104,7 @@ fn compare(
 	(t, new, removed)
 }
 fn report(doc: Document, base: Option<Document>) -> std::io::Result<(String, usize)> {
+	let routes = tape::audit_routes(&doc).map_err(std::io::Error::other)?;
 	let mut fonts = software::Fonts::system()?;
 	let mut metrics = Metrics::new();
 	let before = base
@@ -115,7 +116,7 @@ fn report(doc: Document, base: Option<Document>) -> std::io::Result<(String, usi
 	let file = document::save(std::path::Path::new("."), ".tsv", &tsv)?;
 	Ok((
 		format!(
-			"150条件   指摘 {}   新規 {added}   解消候補 {removed}   {}",
+			"150条件   操作経路 {routes}   指摘 {}   新規 {added}   解消候補 {removed}   {}",
 			now.len(),
 			file.display()
 		),

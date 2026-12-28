@@ -382,6 +382,16 @@ impl<K: Copy + Eq> Workspace<K> {
 	pub(crate) fn owns_keys(&self) -> bool {
 		self.menu_open() || self.nav.is_some()
 	}
+	/// Shortcuts potentially intercepted by this workspace before form dispatch.
+	pub fn shortcut_routes(&self) -> crate::keymap::Routes {
+		crate::keymap::Routes {
+			workspace: true,
+			headings: self.tools.iter().any(|t| !t.items.is_empty()),
+			context_menu: !self.menus.is_empty(),
+			multiple_tabs: self.pages.len() > 1,
+			..Default::default()
+		}
+	}
 	pub fn menu_open(&self) -> bool {
 		self.popup.is_some()
 	}

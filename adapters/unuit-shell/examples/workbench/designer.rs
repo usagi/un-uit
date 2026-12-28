@@ -66,7 +66,7 @@ impl Node {
 		let choices = || [Choice::new(1, s.clone()), Choice::new(2, "標準")];
 		let c = match self.kind {
 			PathList => Control::list(id, choices(), Some(self.value as Id), 2).unwrap().middle_ellipsis(),
-			Search | CaptionInput => Input::new(id, "")
+			Text | Search | CaptionInput => Input::new(id, "")
 				.owned_label(self.input_label.clone())
 				.initial(Editor::new(s).unwrap())
 				.history(32)
@@ -96,10 +96,6 @@ impl Node {
 			Check => Control::checkbox(id, s, self.value != 0),
 			Radio => Control::radio(id, choices(), Some(self.value as Id)).unwrap(),
 			List => Control::list(id, choices(), Some(self.value as Id), 2).unwrap(),
-			Text => Input::new(id, "")
-				.owned_label(self.input_label.clone())
-				.initial(Editor::new(s).unwrap())
-				.build(),
 			Slider | Numeric => {
 				let n = Number::new(0, self.maximum(), 1, self.value, Unit::new("%", 1, 0).unwrap()).unwrap();
 				if self.kind == Slider {
@@ -1182,6 +1178,9 @@ pub(super) fn run() -> native::Result<()> {
 		trial::validate(&doc)?;
 		std::fs::File::create_new(output)?.write_all(doc.source().as_bytes())?;
 		return Ok(());
+	}
+	if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--audit-routes")) {
+		return tape::routes_cli();
 	}
 	if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--audit")) {
 		return matrix::cli();

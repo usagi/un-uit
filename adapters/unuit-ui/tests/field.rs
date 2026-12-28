@@ -120,6 +120,55 @@ fn viewport_and_hit_testing() {
 }
 #[cfg(feature = "routing")]
 #[test]
+fn ime_which_owns_enter_does_not_swallow_the_next_submit() {
+	use winit::event::Ime;
+	let mut f = field();
+	f.set_ime_enter(ImeEnter::ConsumedByIme);
+	f.ime(&Ime::Preedit("にほん".into(), None)).unwrap();
+	assert_eq!(f.key(Key::Enter, false), Reply::Consumed);
+	f.ime(&Ime::Preedit(String::new(), None)).unwrap();
+	f.ime(&Ime::Commit("日本".into())).unwrap();
+	f.ime(&Ime::Preedit(String::new(), None)).unwrap();
+	assert_eq!(f.key(Key::Enter, false), Reply::Submit);
+}
+
+#[cfg(feature = "routing")]
+#[test]
+fn window_dispatch_keeps_ime_and_history_local_but_forwards_pointer_events() {
+	use winit::{
+		event::{DeviceId, Ime, WindowEvent},
+		keyboard::ModifiersState,
+	};
+	let mut f = Field::new(Editor::default(), 2);
+	let mut clip = Memory::default();
+	let mut send = |f: &mut Field, event, focused| f.window_event(&event, ModifiersState::empty(), focused, &mut clip).unwrap();
+	let preedit = || WindowEvent::Ime(Ime::Preedit("にほん".into(), None));
+	let commit = || WindowEvent::Ime(Ime::Commit("日本".into()));
+	assert_eq!(send(&mut f, preedit(), true), Reply::Consumed);
+	assert!(f.composing());
+	assert_eq!(send(&mut f, commit(), false), Reply::Consumed);
+	assert!(!f.composing() && !f.can_undo());
+	assert_eq!(send(&mut f, preedit(), true), Reply::Consumed);
+	assert_eq!(send(&mut f, commit(), true), Reply::Changed);
+	assert_eq!(send(&mut f, WindowEvent::Ime(Ime::Disabled), true), Reply::Consumed);
+	assert_eq!(f.key(Key::Enter, false), Reply::Consumed);
+	f.enter_released();
+	assert_eq!(f.key(Key::Enter, false), Reply::Submit);
+	assert_eq!(send(&mut f, preedit(), true), Reply::Consumed);
+	assert_eq!(send(&mut f, WindowEvent::Focused(false), false), Reply::Forward);
+	assert!(!f.composing());
+	let pointer = WindowEvent::CursorEntered {
+		device_id: DeviceId::dummy(),
+	};
+	assert_eq!(send(&mut f, pointer, true), Reply::Forward);
+	assert_eq!(f.undo(), Reply::Changed);
+	assert_eq!(f.value(), "");
+	assert_eq!(f.redo(), Reply::Changed);
+	assert_eq!(f.value(), "日本");
+}
+
+#[cfg(feature = "routing")]
+#[test]
 fn ime_anchor_and_focus() {
 	use winit::event::Ime;
 	let mut f = field();
@@ -741,6 +790,73 @@ mod standard_render {
 		f.single_column();
 		assert_eq!(f.panel_height(area(0., 0., 400., 200.), Style::default()).unwrap(), 156.);
 		assert_eq!(f.focus(), Some(3));
+	}
+	#[cfg(feature = "routing")]
+	#[test]
+	fn semantic_scope_preserves_draft_list_and_modal_ownership() {
+		use unuit_ui::dialog::{Dialog, DialogHost, Routed};
+		use unuit_ui::{Command, Intent, RecordMode};
+		let mut f = Form::new([
+			Input::new(1u32, "Search").history(8).build(),
+			Control::button(2),
+			Control::list(3, (10..16).map(|i| Choice::new(i, "item")), Some(10), 2).unwrap(),
+		])
+		.unwrap();
+		assert!(f.scroll_list(3, 4));
+		f.focus_on(1);
+		f.field_mut(1).unwrap().insert("A").unwrap();
+		f.field_mut(1).unwrap().preedit("仮", None).unwrap();
+		for op in [Intent::Undo, Intent::Escape, Intent::Invoke(2), Intent::Tab { reverse: false }] {
+			assert_eq!(f.intent(op), Outcome::Consumed);
+		}
+		f.field_mut(1).unwrap().preedit("", None).unwrap();
+		assert_eq!(f.intent(Intent::Undo), Outcome::Changed(1));
+		assert_eq!(f.intent(Intent::Undo), Outcome::Consumed);
+		assert_eq!(f.intent(Intent::Redo), Outcome::Changed(1));
+		f.shortcut(2, None, Command::Activate, None).unwrap();
+		f.record_key(2, RecordMode::Physical).unwrap();
+		assert_eq!(f.intent(Intent::Escape), Outcome::Changed(2));
+		assert_eq!(f.focus(), Some(1));
+		let mut h = DialogHost::<u32, Plan>::default();
+		let mut child = Form::new([Input::new(4, "Name").build()]).unwrap();
+		child.focus_on(4);
+		h.open(&mut f, Dialog::new(7, "Edit", child));
+		assert_eq!(
+			h.intent(&mut f, Intent::Escape),
+			Routed::Modal {
+				dialog: 7,
+				outcome: Outcome::Focus(None)
+			}
+		);
+		h.open(&mut f, Dialog::new(8, "Confirm", Form::new([Control::button(5)]).unwrap()));
+		for op in [Intent::Invoke(2), Intent::Undo, Intent::Redo] {
+			assert_eq!(
+				h.intent(&mut f, op),
+				Routed::Modal {
+					dialog: 8,
+					outcome: Outcome::Consumed
+				}
+			);
+		}
+		for id in [8, 7] {
+			assert_eq!(h.intent(&mut f, Intent::Escape), Routed::Dismiss(id));
+			assert_eq!(h.close(&mut f).unwrap().id, id);
+		}
+		assert_eq!(f.active_focus(), Some(1));
+		assert_eq!(h.intent(&mut f, Intent::Escape), Routed::Root(Outcome::Focus(None)));
+		assert_eq!(f.field(1).unwrap().value(), "A");
+		assert_eq!(f.selected(3), Some(10));
+		assert!(!f.scroll_list(3, 1));
+		assert_eq!(h.intent(&mut f, Intent::Undo), Routed::Root(Outcome::Forward));
+		f.focus_on(3);
+		f.key(Key::Down, false, false);
+		assert_eq!(f.candidate(3), Some(11));
+		assert_eq!(f.intent(Intent::Escape), Outcome::Consumed);
+		assert_eq!(f.candidate(3), Some(10));
+		assert_eq!(f.intent(Intent::Escape), Outcome::Forward);
+		assert_eq!(f.intent(Intent::Tab { reverse: true }), Outcome::Focus(Some(2)));
+		f.set_enabled(2, false);
+		assert_eq!(f.intent(Intent::Tab { reverse: false }), Outcome::Focus(Some(1)));
 	}
 	#[cfg(feature = "routing")]
 	#[test]
@@ -2148,6 +2264,10 @@ fn settings_keep_failed_drafts_and_skip_inherited_values() {
 fn replacement_only_never_enters_public_editor_or_clipboard() {
 	let mut f = Form::new([Control::secret(1, "Credential", "")]).unwrap();
 	f.focus_on(1);
+	#[cfg(feature = "routing")]
+	for op in [Intent::Undo, Intent::Redo, Intent::Invoke(1)] {
+		assert_eq!(f.intent(op), Outcome::Consumed);
+	}
 	let mut clip = Memory {
 		value: "a仮🌙".into(),
 		..Default::default()

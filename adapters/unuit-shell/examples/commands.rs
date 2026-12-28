@@ -120,7 +120,8 @@ fn main() -> native::Result<()> {
 	])
 	.unwrap();
 	let mut workspace = Some(w);
-	let mut opts = Options::new("UNUIT - Commands", 480);
+	let mut opts = Options::new("UNUIT - Commands", 480)
+		.modal_shortcuts(|id, key, mods| id == 30 && mods.is_empty() && matches!(key, W::Named(N::ArrowUp | N::ArrowDown)));
 	opts.attributes = opts.attributes.with_inner_size(LogicalSize::new(690., 570.));
 	let mut palette = None::<Palette<u32, Op>>;
 	let mut settings = None::<Settings<u32>>;
@@ -195,7 +196,7 @@ fn main() -> native::Result<()> {
 				root,
 				"コマンド検索",
 				Input::new(30, "操作名またはキーワード")
-					.description("↑ ↓ で選択    /    Enter で実行    /    Esc で戻る")
+					.description("↑ ↓ で選択    /    Enter で実行    /    Esc で入力解除・戻る")
 					.history(16),
 				31,
 				Action::new(32, "実行").primary(),

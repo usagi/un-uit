@@ -324,12 +324,15 @@ impl<K: Copy + Eq> Form<K> {
 		self.remove_help(id);
 		Some(self.controls.remove(i))
 	}
-	pub fn enabled(&self, id: K) -> bool {
+	fn control_enabled(control: &Control<K>) -> bool {
 		#[cfg(feature = "forms")]
-		if self.group(id).is_some_and(|g| g.cursor.is_none()) {
+		if matches!(control.visual.as_deref(), Some(controls::Visual::Choices(g)) if g.cursor.is_none()) {
 			return false;
 		}
-		self.index(id).is_some_and(|i| self.controls[i].enabled)
+		control.enabled
+	}
+	pub fn enabled(&self, id: K) -> bool {
+		self.index(id).is_some_and(|i| Self::control_enabled(&self.controls[i]))
 	}
 	pub fn set_enabled(&mut self, id: K, enabled: bool) -> bool {
 		let Some(i) = self.index(id) else { return false };
@@ -567,6 +570,10 @@ impl<K: Copy + Eq> Form<K> {
 	}
 	/// Call on a confirmed click (matching press/release) or explicit action.
 	pub fn activate(&mut self, id: K) -> Outcome<K> {
+		#[cfg(feature = "routing")]
+		if self.is_active() && self.explain_command(id) {
+			return Outcome::Consumed;
+		}
 		if !self.focus_on(id) {
 			return Outcome::Consumed;
 		}
@@ -667,6 +674,14 @@ impl<K: Copy + Eq> Form<K> {
 		use winit::keyboard::{Key as W, NamedKey as N};
 		if !self.active {
 			return Ok(Outcome::Consumed);
+		}
+		if event.logical_key == W::Named(N::Escape) {
+			if event.repeat || !event.state.is_pressed() {
+				return Ok(Outcome::Consumed);
+			}
+			if mods.is_empty() {
+				return Ok(self.intent(Intent::Escape));
+			}
 		}
 		#[cfg(feature = "data")]
 		if event.state.is_pressed()
@@ -880,4 +895,137 @@ impl<K: Copy + Eq> Form<K> {
 		}
 		Ok(())
 	}
+}
+
+/// Opt-in collection for a test host. No labels, field values or reason text
+/// leave the form. Call after routing an event or applying a model update.
+/// Commands and controls share stable IDs. A disabled control can veto a
+/// ready command. Reserve u32::MAX for the composition flag.
+#[cfg(feature = "live")]
+impl Form<u32> {
+	pub fn observation(&self, window: u32, page: u32, scope: u32) -> std::io::Result<unuit_workbench::observe::Snapshot> {
+		self.observe_commands(window, page, scope, &crate::commands::Catalog::<u32, ()>::new([]).unwrap(), |_| 0)
+	}
+	pub fn observe_commands<A>(
+		&self,
+		window: u32,
+		page: u32,
+		scope: u32,
+		commands: &crate::commands::Catalog<u32, A>,
+		reason: impl Fn(&crate::commands::Entry<u32, A>) -> u32,
+	) -> std::io::Result<unuit_workbench::observe::Snapshot> {
+		use crate::commands::State;
+		use unuit_workbench::{
+			observe::{Gate, Snapshot},
+			timeline::IME,
+		};
+		let mut map = std::collections::BTreeMap::new();
+		for control in &self.controls {
+			let enabled = Self::control_enabled(control);
+			map.insert(control.id, if enabled { Gate::Ready } else { Gate::Disabled(0) });
+		}
+		for entry in commands.entries() {
+			let gate = match &entry.state {
+				State::Ready => {
+					map.entry(entry.id).or_insert(Gate::Ready);
+					continue;
+				}
+				State::Disabled(_) => Gate::Disabled(reason(entry)),
+				State::Running(_) => Gate::Running(reason(entry)),
+			};
+			map.insert(entry.id, gate);
+		}
+		if map
+			.insert(IME, if self.composing() { Gate::Running(0) } else { Gate::Ready })
+			.is_some()
+		{
+			return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "reserved IME ID"));
+		}
+		Ok(Snapshot {
+			window,
+			page,
+			focus: self.active_focus().map(|id| (scope, id)),
+			gates: map.into_iter().collect(),
+		})
+	}
+}
+#[cfg(all(test, feature = "live"))]
+#[test]
+fn observes_form_without_input_or_reasons() {
+	use crate::commands::{Catalog, Entry, State};
+	use unuit_workbench::{observe::Gate, timeline::IME};
+	let mut f = Form::new([crate::Input::new(1, "Private").build(), Control::button(2).disabled()]).unwrap();
+	f.focus_on(1);
+	f.field_mut(1).unwrap().preedit("未確定", None).unwrap();
+	let mut c = Catalog::new([Entry::new(2, "Hidden", ()), Entry::new(3, "Load", ())]).unwrap();
+	c.set(3, State::Running("Private".into()), None);
+	let s = f.observe_commands(1, 2, 4, &c, |_| 7).unwrap();
+	assert_eq!(s.focus, Some((4, 1)));
+	assert_eq!(
+		s.gates,
+		[
+			(1, Gate::Ready),
+			(2, Gate::Disabled(0)),
+			(3, Gate::Running(7)),
+			(IME, Gate::Running(0))
+		]
+	);
+	f.field_mut(1).unwrap().commit("確定").unwrap();
+	assert!(f.observation(1, 2, 4).unwrap().gates.contains(&(IME, Gate::Ready)));
+	f.set_active(false);
+	assert_eq!(f.observation(1, 2, 4).unwrap().focus, None);
+	assert!(Form::new([Control::button(IME)]).unwrap().observation(1, 2, 4).is_err());
+}
+
+#[cfg(all(test, feature = "live", feature = "routing"))]
+#[test]
+fn ime_observation_waits_for_model_and_confirmation_key() {
+	use std::time::Duration;
+	use unuit_workbench::{
+		observe::Gate,
+		timeline::{Completion, Condition, IME, Signal, Step},
+	};
+	use winit::event::Ime;
+	let mut f = Form::new([crate::Input::new(1, "Search").build()]).unwrap();
+	f.focus_on(1);
+	let target = f.target().unwrap();
+	let snapshot = |f: &Form<u32>| f.observation(1, 2, 3).unwrap();
+	let commit = Signal::Committed {
+		scope: 3,
+		field: 1,
+		epoch: target.epoch,
+	};
+	let enter = Signal::EnterConsumed {
+		scope: 3,
+		field: 1,
+		epoch: target.epoch,
+	};
+	let mut wait = Completion::all(
+		1,
+		Duration::from_secs(2),
+		[
+			Condition::Gate(IME, Gate::Ready),
+			Condition::Signal(commit),
+			Condition::Signal(enter),
+		],
+	);
+	let now = Duration::ZERO;
+	f.ime(target, &Ime::Preedit("かな".into(), None), true).unwrap();
+	assert!(snapshot(&f).gates.contains(&(IME, Gate::Running(0))));
+	f.ime(target, &Ime::Preedit(String::new(), None), true).unwrap();
+	assert!(!wait.poll(now, &snapshot(&f), Some(enter)).unwrap());
+	f.ime(target, &Ime::Preedit("かな".into(), None), true).unwrap();
+	assert_eq!(f.ime(target, &Ime::Commit("仮名".into()), true).unwrap(), Outcome::Changed(1));
+	assert_eq!(f.field(1).unwrap().value(), "仮名");
+	assert!(!wait.poll(now, &snapshot(&f), Some(commit)).unwrap());
+	assert_eq!(f.key(Key::Enter, false, false), Outcome::Consumed);
+	assert!(wait.poll(now, &snapshot(&f), Some(enter)).unwrap());
+	let mut response = vec![];
+	Step {
+		action: Some(4),
+		state: snapshot(&f),
+	}
+	.respond(2, &mut response)
+	.unwrap();
+	assert_eq!(response, b"2 1 2 3.1 4 1=R 4294967295=R\n");
 }

@@ -63,6 +63,26 @@ pub enum Blocked<'a> {
 	Stale,
 }
 
+/// Opt-in test evidence for Workbench project replay. Pass only public test
+/// labels: the reason is included verbatim. No arguments, field values or
+/// keyboard events are recorded. Use increasing revisions per page and ID.
+impl<A> Entry<u32, A> {
+	pub fn write_gate(&self, out: &mut impl std::io::Write, page: &str, command: &str, revision: u64) -> std::io::Result<()> {
+		let (kind, reason) = match &self.state {
+			State::Ready => ("ready", "-"),
+			State::Disabled(t) => ("disable", t.as_ref()),
+			State::Running(t) => ("running", t.as_ref()),
+		};
+		if [page, command, reason]
+			.iter()
+			.any(|s| s.trim().is_empty() || s.chars().any(char::is_control))
+		{
+			return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid gate observation"));
+		}
+		writeln!(out, "UNUIT-GATE\t1\t{page}\t{}\t{command}\t{revision}\t{kind}\t{reason}", self.id)
+	}
+}
+
 pub struct Catalog<K, A>(Vec<Entry<K, A>>);
 impl<K: Copy + Eq, A> Catalog<K, A> {
 	pub fn new(entries: impl IntoIterator<Item = Entry<K, A>>) -> Result<Self, K> {
@@ -156,7 +176,9 @@ mod ui {
 		}
 		/// Register without a button or tab stop. Activation preserves field focus.
 		pub fn bind(&self, form: &mut Form<K>) -> Result<(), ShortcutError<K>> {
-			form.bind_command(self.id, self.shortcut.clone(), self.state == State::Ready)
+			form.bind_command(self.id, self.shortcut.clone(), self.state == State::Ready)?;
+			form.sync_reason(self.id, &self.state);
+			Ok(())
 		}
 		/// Install a visible local command. A conflicting binding leaves no button behind.
 		pub fn install(&self, form: &mut Form<K>) -> Result<(), ShortcutError<K>> {
@@ -170,6 +192,7 @@ mod ui {
 		}
 		pub fn sync(&self, form: &mut Form<K>) -> bool {
 			if form.sync_command(self.id, self.state == State::Ready) {
+				form.sync_reason(self.id, &self.state);
 				return true;
 			}
 			let a = self.action(form);
@@ -177,6 +200,7 @@ mod ui {
 				return false;
 			}
 			form.set_enabled(self.id, a.enabled);
+			form.sync_reason(self.id, &self.state);
 			if !self.help.is_empty() || self.state.reason().is_some() || form.help_for(self.id).is_some() {
 				form.help(
 					self.id,
@@ -188,6 +212,28 @@ mod ui {
 		}
 	}
 	impl<K: Copy + Eq, A> Catalog<K, A> {
+		/// Re-evaluate at the point of execution using the same policy as apply_gate.
+		/// A stale reply must never overwrite the current target's gate. Update
+		/// the active form before returning, even when the operation is refused.
+		pub fn recheck(
+			&mut self,
+			form: &mut Form<K>,
+			id: K,
+			valid: impl FnOnce(&A) -> bool,
+			gate: impl FnOnce(K, &A) -> State,
+		) -> Result<&A, Blocked<'_>> {
+			let e = self.0.iter_mut().find(|e| e.id == id).ok_or(Blocked::Missing)?;
+			if !valid(&e.args) {
+				return Err(Blocked::Stale);
+			}
+			e.state = gate(id, &e.args);
+			e.sync(form);
+			if let Some(reason) = e.state.reason() {
+				form.explain_command(id);
+				return Err(Blocked::Unavailable(reason));
+			}
+			Ok(&e.args)
+		}
 		/// Call on state or binding changes, not on every frame.
 		pub fn sync(&self, form: &mut Form<K>) {
 			for e in self.entries() {
@@ -282,5 +328,47 @@ mod tests {
 		assert!(list[0].enabled);
 		assert!(!list[1].enabled);
 		assert!(list[1].label.contains("Published"));
+	}
+
+	#[cfg(feature = "routing")]
+	#[test]
+	fn gate_changes_reject_late_results_and_preserve_errors() {
+		use crate::{Chord, Form, Intent, Outcome, Severity};
+		use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+		let mut f = Form::new([]).unwrap();
+		let mut c = Catalog::new([
+			Entry::new(1, "Run", 42).shortcut(Chord::physical(KeyCode::F7, Default::default())),
+			Entry::new(2, "Start", 42),
+		])
+		.unwrap();
+		c.get(1).unwrap().install(&mut f).unwrap();
+		c.get(2).unwrap().bind(&mut f).unwrap();
+		f.notice(Severity::Info, "selected");
+		c.apply_gate(|_, _| State::Disabled("Confirm compatibility".into()));
+		c.sync(&mut f);
+		assert_eq!(f.intent(Intent::Invoke(2)), Outcome::Consumed);
+		assert_eq!(f.current_notice(), Some((Severity::Info, "Confirm compatibility")));
+		assert_eq!(
+			f.dispatch_shortcut(&Key::Named(NamedKey::F7), PhysicalKey::Code(KeyCode::F7), Default::default(), false),
+			Outcome::Consumed
+		);
+		assert_eq!(
+			c.recheck(&mut f, 1, |_| true, |_, _| State::Running("Connecting".into())),
+			Err(Blocked::Unavailable("Connecting"))
+		);
+		assert_eq!(c.recheck(&mut f, 1, |a| *a == 41, |_, _| State::Ready), Err(Blocked::Stale));
+		assert_eq!(f.current_notice(), Some((Severity::Info, "Connecting")));
+		assert_eq!(c.recheck(&mut f, 1, |_| true, |_, _| State::Ready), Ok(&42));
+		assert_eq!(f.current_notice(), Some((Severity::Info, "selected")));
+		assert_eq!(f.intent(Intent::Invoke(1)), Outcome::Activate(1));
+		f.notice(Severity::Error, "offline");
+		assert_eq!(
+			c.recheck(&mut f, 1, |_| true, |_, _| State::Disabled("Version removed".into())),
+			Err(Blocked::Unavailable("Version removed"))
+		);
+		assert_eq!(f.current_notice(), Some((Severity::Error, "offline")));
+		assert_eq!(f.command_reason(1), Some("Version removed"));
+		assert!(f.unbind_command(2));
+		assert!(f.command_reason(2).is_none());
 	}
 }

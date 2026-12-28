@@ -104,6 +104,8 @@ struct Snapshot {
 /// is one undo unit. Capacity bounds snapshots (not bytes); zero disables history.
 #[derive(Default)]
 pub struct Field {
+	#[cfg(feature = "routing")]
+	ime_enter: ImeEnter,
 	#[cfg(feature = "secret")]
 	secret: Option<Box<secret::Draft>>,
 	issue: Option<Box<str>>,

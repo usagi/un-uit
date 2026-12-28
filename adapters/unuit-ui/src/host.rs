@@ -1,12 +1,80 @@
 use crate::{Clipboard, Error, Failure, Field, Key, Motion, Reply, Selection, Transfer};
 use winit::{
 	dpi::{PhysicalPosition, PhysicalSize},
-	event::{Ime, KeyEvent},
-	keyboard::{Key as K, ModifiersState, NamedKey as N},
+	event::{Ime, KeyEvent, WindowEvent},
+	keyboard::{Key as K, KeyCode, ModifiersState, NamedKey as N},
 	window::Window,
 };
 
+/// The key's place in the US layout, for layouts without Latin letters.
+fn latin(code: KeyCode) -> Option<char> {
+	use KeyCode::*;
+	let codes = [
+		KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV,
+		KeyW, KeyX, KeyY, KeyZ,
+	];
+	codes.iter().position(|c| *c == code).map(|i| (b'a' + i as u8) as char)
+}
+pub(crate) fn shortcut_letter(s: &str, physical: winit::keyboard::PhysicalKey) -> Option<char> {
+	let mut chars = s.chars();
+	let c = chars.next().filter(|_| chars.next().is_none())?;
+	if c.is_ascii_graphic() {
+		return Some(c.to_ascii_lowercase());
+	}
+	let winit::keyboard::PhysicalKey::Code(code) = physical else {
+		return None;
+	};
+	latin(code)
+}
+
+/// Whether the host also delivers the key that confirmed a conversion.
+/// Choose from observed input behavior, not the OS name alone.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImeEnter {
+	/// Protect against accidental submission until Enter is released.
+	#[default]
+	MayEcho,
+	/// The input method consumes confirmation. The next Enter is a new action.
+	ConsumedByIme,
+}
+
 impl Field {
+	/// Set before the next conversion. Applies to winit IME events only.
+	pub fn set_ime_enter(&mut self, delivery: ImeEnter) {
+		self.ime_enter = delivery;
+	}
+	/// Route native events to the current field before handling product shortcuts.
+	/// Pass both key edges, including the release of the IME confirmation key.
+	/// Check keyboard focus at delivery, as for [`crate::Form::ime`].
+	///
+	/// Only [`Reply::Forward`] permits further dispatch. On [`Reply::Submit`]
+	/// the host decides whether to accept the draft. Repaint on IME and key
+	/// events even when only the selection or preedit changed. Errors consume
+	/// the event. Blur cancels composition and still forwards the focus change.
+	/// Do not also call [`Self::keyboard`] or [`Self::ime`] for the same event.
+	pub fn window_event<C: Clipboard>(
+		&mut self,
+		event: &WindowEvent,
+		mods: ModifiersState,
+		has_keyboard_focus: bool,
+		clipboard: &mut C,
+	) -> Result<Reply, Failure<C::Failure>> {
+		match event {
+			WindowEvent::Focused(false) => {
+				self.blur();
+				Ok(Reply::Forward)
+			}
+			WindowEvent::Ime(_) | WindowEvent::KeyboardInput { .. } if !has_keyboard_focus => {
+				self.blur();
+				Ok(Reply::Consumed)
+			}
+			WindowEvent::Ime(ime) => self.ime(ime).map_err(Failure::Input),
+			WindowEvent::KeyboardInput { is_synthetic: true, .. } => Ok(Reply::Consumed),
+			WindowEvent::KeyboardInput { event, .. } => self.keyboard(event, mods, clipboard),
+			_ => Ok(Reply::Forward),
+		}
+	}
+
 	/// Supply events only for the active field. Clear local composition if
 	/// the platform sends invalid input. A rejected commit never replaces text.
 	pub fn ime(&mut self, event: &Ime) -> Result<Reply, Error> {
@@ -26,7 +94,10 @@ impl Field {
 			Ime::Commit(s) => self.commit(s),
 		};
 		if result.is_err() {
-			self.blur()
+			self.blur();
+		} else if self.ime_enter == ImeEnter::ConsumedByIme && !self.composing() {
+			// A trailing empty preedit can follow the commit in the same batch.
+			self.enter_released();
 		}
 		result
 	}
@@ -46,6 +117,9 @@ impl Field {
 			return Ok(Reply::Consumed);
 		}
 		if self.composing() {
+			return Ok(Reply::Consumed);
+		}
+		if event.repeat && *k == K::Named(N::Escape) {
 			return Ok(Reply::Consumed);
 		}
 		// An enclosing default button must never receive a confirming Enter,
@@ -68,13 +142,13 @@ impl Field {
 		}
 		if mods.control_key() && !mods.alt_key() {
 			let K::Character(letter) = k else { return Ok(Reply::Forward) };
-			return match letter.as_str() {
-				"a" | "A" => Ok(self.key(Key::SelectAll, false)),
-				"c" | "C" => self.transfer(Transfer::Copy, clipboard),
-				"x" | "X" => self.transfer(Transfer::Cut, clipboard),
-				"v" | "V" => self.transfer(Transfer::Paste, clipboard),
-				"z" | "Z" if !mods.shift_key() => Ok(self.undo()),
-				"y" | "Y" | "z" | "Z" => Ok(self.redo()),
+			return match shortcut_letter(letter, event.physical_key) {
+				Some('a') => Ok(self.key(Key::SelectAll, false)),
+				Some('c') => self.transfer(Transfer::Copy, clipboard),
+				Some('x') => self.transfer(Transfer::Cut, clipboard),
+				Some('v') => self.transfer(Transfer::Paste, clipboard),
+				Some('z') if !mods.shift_key() => Ok(self.undo()),
+				Some('y' | 'z') => Ok(self.redo()),
 				_ => Ok(Reply::Forward),
 			};
 		}

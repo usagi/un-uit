@@ -155,12 +155,14 @@ impl<K: Copy + Eq> Group<K> {
 		}
 		self.first..self.first + self.limit.min(self.options.len())
 	}
-	pub(super) fn reset(&mut self) {
-		self.cursor = self
-			.options
+	pub(super) fn reset_cursor(&self) -> Option<usize> {
+		self.options
 			.iter()
 			.position(|o| o.enabled && Some(o.id) == self.selected)
-			.or_else(|| self.options.iter().position(|o| o.enabled));
+			.or_else(|| self.options.iter().position(|o| o.enabled))
+	}
+	pub(super) fn reset(&mut self) {
+		self.cursor = self.reset_cursor();
 		self.reveal()
 	}
 	pub(super) fn confirm(&mut self, id: K) -> Outcome<K> {

@@ -388,6 +388,10 @@ fn mount(doc: &mut Document, group: u32, part: Document) -> Result<(), String> {
 	Ok(())
 }
 fn write_project(app: &project::Project, path: &Path, binary: bool, live: bool) -> Result<(), String> {
+	// Cargo sets PROFILE in build scripts, including custom profiles inheriting release.
+	if live && std::env::var_os("PROFILE").as_deref() == Some(std::ffi::OsStr::new("release")) {
+		return Err("live Workbench generation is disabled for release builds; use the non-live generator".into());
+	}
 	let mut rust = if live { app.render(Some(path))? } else { app.rust()? };
 	if binary {
 		writeln!(

@@ -3,6 +3,8 @@
 //! F9 detaches. Hold Shift when picking to move the whole tab group.
 #[path = "workbench/designer.rs"]
 mod designer;
+#[path = "workbench/timeline.rs"]
+mod timeline;
 use unuit::{
 	Bounds,
 	layout::{
@@ -363,6 +365,79 @@ mod stage;
 #[path = "workbench/studio_spec.rs"]
 mod studio_spec;
 fn main() -> native::Result<()> {
+	let mut args = std::env::args_os().skip(1);
+	let mode = args.next();
+	if mode.as_deref() == Some(std::ffi::OsStr::new("--batch")) {
+		let dir = args.next().ok_or("expected a directory of routes")?;
+		let out = args.next().ok_or("expected a new results directory")?;
+		let capture = match args.next() {
+			None => false,
+			Some(v) if v == "--frames" => true,
+			_ => return Err("expected --frames".into()),
+		};
+		if args.next().is_some() {
+			return Err("unexpected batch argument".into());
+		}
+		unuit_workbench::suite::batch(dir.as_ref(), out.as_ref(), capture)?;
+		return Ok(());
+	}
+	if let Some(flag @ ("--watch" | "--timeline" | "--slice-observation" | "--generate-regression")) =
+		mode.as_deref().and_then(|v| v.to_str())
+	{
+		let path = args.next().ok_or("expected a route")?;
+		if matches!(flag, "--timeline" | "--watch") {
+			if args.next().is_some() {
+				return Err("unexpected timeline argument".into());
+			}
+			if flag == "--watch" {
+				return timeline::watch(path.as_ref());
+			}
+			return timeline::run(path.as_ref());
+		}
+		let t = unuit_workbench::timeline::Timeline::load(path.as_ref())?;
+		let dest = args.next().ok_or("expected an output file")?;
+		let slice = if let Some(start) = args.next() {
+			t.slice(
+				start.to_str().ok_or("invalid step")?.parse()?,
+				args.next().and_then(|s| s.to_str()?.parse().ok()).ok_or("expected end step")?,
+			)?
+		} else if flag == "--slice-observation" {
+			return Err("expected first and last action steps".into());
+		} else {
+			t
+		};
+		if args.next().is_some() {
+			return Err("unexpected route argument".into());
+		}
+		if flag == "--generate-regression" {
+			slice.regression(dest.as_ref())?;
+		} else {
+			slice.save(dest.as_ref())?;
+		}
+		return Ok(());
+	}
+	if matches!(
+		mode.as_deref().and_then(|v| v.to_str()),
+		Some("--observe" | "--check-observation" | "--observation-actions")
+	) {
+		let file = args.next().ok_or("expected a scenario path")?;
+		if args.next().is_some() {
+			return Err("unexpected observation argument".into());
+		}
+		if mode.as_deref() == Some(std::ffi::OsStr::new("--observation-actions")) {
+			for (step, id) in unuit_workbench::observe::actions(file.as_ref())? {
+				println!("{step} {id}");
+			}
+			return Ok(());
+		}
+		unuit_workbench::observe::monitor(
+			std::io::stdin().lock(),
+			std::io::stderr().lock(),
+			file.as_ref(),
+			mode.unwrap() == "--check-observation",
+		)?;
+		return Ok(());
+	}
 	if std::env::args_os().nth(1).is_some_and(|s| s == "--stage") {
 		return stage::run();
 	}
@@ -388,6 +463,7 @@ fn main() -> native::Result<()> {
 			|| s == "--project"
 			|| s == "--preview"
 			|| s == "--design"
+			|| s == "--audit-routes"
 			|| s == "--audit"
 			|| s == "--replay"
 			|| s == "--generate"

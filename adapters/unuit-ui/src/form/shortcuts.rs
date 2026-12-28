@@ -178,6 +178,16 @@ pub enum Command {
 	Activate,
 	Focus,
 }
+/// Operations shared by buttons, menus, palettes and keyboard adapters.
+/// Send only the initial press for Escape and commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent<K> {
+	Escape,
+	Undo,
+	Redo,
+	Tab { reverse: bool },
+	Invoke(K),
+}
 struct Entry<K> {
 	#[cfg(feature = "routing")]
 	standalone: Option<bool>,
@@ -218,6 +228,68 @@ impl<K: Copy + Eq> Bindings<K> {
 	}
 }
 impl<K: Copy + Eq> Form<K> {
+	/// Resolve one action in this focus scope. Only Forward can reach the
+	/// product. An empty local history still owns Undo and Redo. Escape leaves
+	/// a text field without discarding its draft or submitting it.
+	pub fn intent(&mut self, intent: Intent<K>) -> Outcome<K> {
+		if !self.is_active() || self.composing() {
+			return Outcome::Consumed;
+		}
+		if let Some(id) = self.recording() {
+			if intent == Intent::Escape {
+				self.cancel_recording();
+				return Outcome::Changed(id);
+			}
+			return Outcome::Consumed;
+		}
+		match intent {
+			Intent::Escape => {
+				if self.help_open() {
+					self.close_help();
+					return Outcome::Consumed;
+				}
+				// A settled list has no provisional selection to cancel.
+				if let Some(id) = self.focus()
+					&& self.target().is_none()
+					&& let Some(g) = self.group(id)
+					&& !g.palette
+					&& g.cursor == g.reset_cursor()
+				{
+					return Outcome::Forward;
+				}
+				let out = self.key(crate::Key::Escape, false, false);
+				if out == Outcome::Forward && self.target().is_some() {
+					self.clear_focus();
+					return Outcome::Focus(None);
+				}
+				out
+			}
+			Intent::Tab { reverse } => self.tab(reverse),
+			Intent::Undo | Intent::Redo => {
+				let Some(t) = self.target() else { return Outcome::Forward };
+				let field = self.field_mut(t.id).unwrap();
+				#[cfg(feature = "secret")]
+				if field.is_secret() {
+					return Outcome::Consumed;
+				}
+				let reply = if intent == Intent::Undo { field.undo() } else { field.redo() };
+				self.edit_result(t.id, reply)
+			}
+			Intent::Invoke(id) => {
+				#[cfg(feature = "secret")]
+				if self.secret_focus() {
+					return Outcome::Consumed;
+				}
+				if let Some(enabled) = self.standalone(id) {
+					if !enabled {
+						self.explain_command(id);
+					}
+					return if enabled { Outcome::Activate(id) } else { Outcome::Consumed };
+				}
+				self.activate(id)
+			}
+		}
+	}
 	/// Register a local command. Scope is the required focus ID, or the entire form.
 	pub fn shortcut(&mut self, id: K, scope: Option<K>, command: Command, default: Option<Chord>) -> Result<(), ShortcutError<K>> {
 		if self.index(id).is_none() || scope.is_some_and(|k| self.index(k).is_none()) {
@@ -349,6 +421,7 @@ impl<K: Copy + Eq> Form<K> {
 		}
 	}
 	pub(super) fn remove_binding(&mut self, id: K) {
+		self.clear_reason(id);
 		if let Some(b) = &mut self.bindings {
 			b.entries.retain(|e| e.id != id && e.scope != Some(id));
 			self.cancel_recording()
@@ -413,31 +486,25 @@ impl<K: Copy + Eq> Form<K> {
 		Ok(first.map(|e| (e.id, e.command)))
 	}
 	pub(crate) fn shortcut_key(&mut self, event: &KeyEvent, mods: Modifiers) -> Outcome<K> {
-		if !self.active || self.composing() || !event.state.is_pressed() {
+		if !event.state.is_pressed() {
 			return Outcome::Consumed;
 		}
-		let (id, command) = match self.lookup_shortcut(&event.logical_key, event.physical_key, mods) {
+		self.dispatch_shortcut(&event.logical_key, event.physical_key, mods, event.repeat)
+	}
+	/// Resolve a shortcut press after text input and navigation had first refusal.
+	pub fn dispatch_shortcut(&mut self, logical: &Key, physical: PhysicalKey, mods: Modifiers, repeat: bool) -> Outcome<K> {
+		let (id, command) = match self.lookup_shortcut(logical, physical, mods) {
 			Ok(Some(pair)) => pair,
 			Ok(None) => return Outcome::Forward,
 			Err(_) => return Outcome::Consumed,
 		};
-		#[cfg(feature = "routing")]
-		if let Some(enabled) = self.standalone(id) {
-			return if enabled && !event.repeat {
-				Outcome::Activate(id)
-			} else {
-				Outcome::Consumed
-			};
-		}
-		if event.repeat || !self.enabled(id) {
+		if repeat {
 			return Outcome::Consumed;
 		}
 		match command {
-			Command::Activate => self.activate(id),
-			Command::Focus => {
-				self.focus_on(id);
-				Outcome::Focus(Some(id))
-			}
+			Command::Activate => self.intent(Intent::Invoke(id)),
+			Command::Focus if self.focus_on(id) => Outcome::Focus(Some(id)),
+			Command::Focus => Outcome::Consumed,
 		}
 	}
 }

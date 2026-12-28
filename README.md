@@ -5,10 +5,10 @@
 
 ```toml
 [dependencies]
-unuit = { path = "../un-uit", features = ["layout", "input"] }
+unuit = { version = "2.1", features = ["layout", "input"] }
 ```
 
-## 用途に合わせて選ぶ（UNUIT 4.2 クレート・feature 一覧）
+## 用途に合わせて選ぶ（UNUIT 4.3 クレート・feature 一覧）
 
 | やりたいこと | クレート | 主な feature | 主な入口 |
 |---|---|---|---|
@@ -30,6 +30,7 @@ unuit = { path = "../un-uit", features = ["layout", "input"] }
 | 開いたまま左右へ広げる窓 | `unuit-shell` | `(default)` / `--no-default-features` | [WindowExtension](adapters/unuit-shell/src/native/extension.rs) |
 | 画面をすべて自分で描く窓（入力欄・日本語変換・焦点・スライダー・スクロール付き） | `unuit-shell` | `stage` | [run_screen](adapters/unuit-shell/src/native/stage.rs) / [stage::Stage](adapters/unuit-ui/src/stage.rs)（窓なし） / [例](adapters/unuit-shell/examples/screen.rs) |
 | 複数画面・独自描画との合成シェル・設定アプリ | `unuit-shell` | `desktop` | [shell::Desktop](adapters/unuit-shell/src/native/shell.rs) / [app::App](adapters/unuit-shell/src/app.rs) |
+| 変換確定・Undo・Redo・キー割り当ての競合診断 | `unuit-ui` | `routing` | [Field::window_event](adapters/unuit-ui/src/host.rs) / [Keymap::diagnose](adapters/unuit-ui/src/form/shortcuts/keymap.rs) |
 | 画面コード生成・配置推定（`[build-dependencies]`） | `unuit-workbench` | `data`, `canvas`, `live` | [adapters/unuit-workbench/](adapters/unuit-workbench/) |
 | Windows Direct2D / DirectWrite 描画 | `unuit-d2d` | `widgets` | [adapters/unuit-d2d/](adapters/unuit-d2d/) |
 | Linux Fontconfig 探索 | `unuit-fontconfig` | （既定） | [adapters/unuit-fontconfig/](adapters/unuit-fontconfig/) |
@@ -38,7 +39,7 @@ unuit = { path = "../un-uit", features = ["layout", "input"] }
 
 Wayland では `xdg_toplevel` の `set_visible(false)` が無効なため、常駐小窓の `hide()` はネイティブサーフェスを破棄してイベントループを維持し、`show()` / `show_at()` で再生成します（`on_window_created` / `try_on_window_created` は再生成ごとに呼ばれ、`show_at()` の座標配置はコンポジター管理です）。
 
-1.x（`unuit-field` / `unuit-desktop`）からの移行は [MIGRATION-2.0.md](MIGRATION-2.0.md)、2.x からの移行・3.0 互換表は [MIGRATION-3.0.md](MIGRATION-3.0.md)、3.x からの移行・4.0 互換表と 4.1・4.2 の追加は [MIGRATION-4.0.md](MIGRATION-4.0.md) を参照してください。
+1.x（`unuit-field` / `unuit-desktop`）からの移行は [MIGRATION-2.0.md](MIGRATION-2.0.md)、2.x からの移行・3.0 互換表は [MIGRATION-3.0.md](MIGRATION-3.0.md)、3.x からの移行・4.0 互換表と 4.1〜4.3 の追加は [MIGRATION-4.0.md](MIGRATION-4.0.md) を参照してください。
 
 ## 動かしてみる
 
@@ -58,7 +59,7 @@ cargo run --locked --manifest-path adapters/unuit-shell/Cargo.toml --example scr
 
 ## Workbench と既存画面への部分組み込み
 
-視覚的な設計は [Workbench](adapters/unuit-shell/examples/workbench/) が入口です。
+Git リポジトリーのルートで実行します。視覚的な設計は [Workbench](adapters/unuit-shell/examples/workbench/) が入口です。
 
 ```sh
 cargo run --locked --manifest-path adapters/unuit-shell/Cargo.toml --example workbench --features desktop -- --new-app viewer
@@ -67,6 +68,8 @@ cargo run --manifest-path viewer/Cargo.toml
 ```
 
 生成先には新しいディレクトリーを指定します。SDK はローカルのパス依存です。画面は `home.unui`、表示設定は `viewer.unapp` で編集します。再ビルド時の自動生成先は Cargo の `OUT_DIR` で、手書きの `product.rs` は維持されます。
+配布用のビルドでは `workbench` と `live` を無効にし、`unuit-workbench` は `[build-dependencies]` だけに置きます。`generate_live_*` は release のビルドスクリプトから呼び出すと失敗します。観測用の `live`、試験ドライバーを起動できる `tools` は開発専用です。
+
 実窓と接続する開発時だけ、最後のコマンドに `--features workbench -- --workbench <信頼するWorkbench実行ファイルの絶対パス>` を追加します。
 
 ### 既存の画面に一部だけ組み込む

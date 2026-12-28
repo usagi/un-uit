@@ -21,7 +21,13 @@ impl Presentation<'_> {
 
 pub mod codegen;
 pub mod flow_codegen;
+#[cfg(any(feature = "live", feature = "tools"))]
+pub mod observe;
 #[cfg(feature = "canvas")]
 pub mod picture;
+#[cfg(feature = "tools")]
+pub mod suite;
+#[cfg(any(feature = "live", feature = "tools"))]
+pub mod timeline;
 #[cfg(feature = "canvas")]
 pub use picture::PictureCanvas;

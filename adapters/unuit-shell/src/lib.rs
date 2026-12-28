@@ -32,6 +32,8 @@ pub use unuit_ui as ui;
 pub use unuit_ui::ClipboardError;
 
 mod native;
+#[cfg(feature = "live")]
+pub use native::Observed;
 #[cfg(feature = "system-fonts")]
 pub use native::run_system;
 #[cfg(feature = "desktop")]
