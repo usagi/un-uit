@@ -425,6 +425,15 @@ impl<K: Copy + Eq> Deck<K> {
 			if reverse { next >= current } else { next <= current }
 		})
 	}
+	fn next_on_tab(&self, root: &Form<K>, reverse: bool) -> Option<(Option<usize>, K)> {
+		let current = self.active.map_or(root, |i| &self.items[i].form);
+		// An empty or fully disabled form is already at both edges (None == None).
+		// With enabled controls, let the form itself handle the first Tab.
+		if current.focus() != unuit_ui::__shell::tab_edge(current, !reverse) {
+			return None;
+		}
+		self.next(root, reverse)
+	}
 	fn next(&self, root: &Form<K>, reverse: bool) -> Option<(Option<usize>, K)> {
 		let n = self.items.len() + 1;
 		let current = self.active.map_or(0, |i| i + 1);
@@ -600,9 +609,7 @@ impl<K: Copy + Eq> Deck<K> {
 					&& !captured
 					&& !f.composing()
 					&& (mods - ModifiersState::SHIFT).is_empty()
-					&& f.focus().is_some()
-					&& f.focus() == unuit_ui::__shell::tab_edge(f, !reverse)
-					&& let Some((next, id)) = self.next(x.root, reverse)
+					&& let Some((next, id)) = self.next_on_tab(x.root, reverse)
 				{
 					self.switch(&mut x, next);
 					let next_form = self.active_mut(x.root);
@@ -850,6 +857,27 @@ mod tests {
 			f.notice(unuit_ui::Severity::Info, "");
 			d.items[0].paint(area(0., 0., 200., 120.), &mut fonts.measure()).unwrap();
 		}
+	}
+	#[test]
+	fn initial_tab_enters_visible_panes_only_when_root_has_no_target() {
+		let mut d = Deck::default();
+		let empty = buttons(&[]);
+		assert_eq!(d.next_on_tab(&empty, false), None);
+		d.push(1, buttons(&[10]));
+		d.push(2, buttons(&[20, 21]));
+		d.push(3, buttons(&[30, 31]));
+		for p in &mut d.items[1..] {
+			p.frame = Some(area(0., 0., 120., 80.));
+		}
+		d.items[1].form.set_enabled(20, false);
+		assert_eq!(d.next_on_tab(&empty, false), Some((Some(1), 21)));
+		assert_eq!(d.next_on_tab(&empty, true), Some((Some(2), 31)));
+		let mut root = buttons(&[9]);
+		assert_eq!(d.next_on_tab(&root, false), None);
+		assert_eq!(d.next_on_tab(&root, true), None);
+		root.set_enabled(9, false);
+		assert_eq!(d.next_on_tab(&root, false), Some((Some(1), 21)));
+		assert_eq!(d.next_on_tab(&root, true), Some((Some(2), 31)));
 	}
 	#[test]
 	fn order_skips_hidden_and_disabled_and_restores_owner() {
